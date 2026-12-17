@@ -17,7 +17,20 @@ public sealed class WindowManagerService : IDisposable
     private IntPtr _destroyHook;
     private IntPtr _mouseHook;
     private bool _offScreenMovementEnabled = true;
-    private bool _disposed;
+    private int _disposed;
+    private readonly object _signalSync = new();
+    private bool _signalDisposed;
+
+    private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+    internal bool HasActiveMouseHook => _mouseHook != IntPtr.Zero;
+    internal bool HasActiveLocationHook => _locationHook != IntPtr.Zero;
+    internal bool HasActiveDestroyHook => _destroyHook != IntPtr.Zero;
+    internal bool IsDragWorkerAlive => _dragWorkerThread.IsAlive;
+    internal bool IsDragSignalDisposed => Volatile.Read(ref _signalDisposed);
+    internal Action? BeforeRestoreInDisposeHook { get; set; }
+    internal Action? WorkerStepHook { get; set; }
+    internal Exception? LastWorkerException { get; private set; }
 
     // Alt-drag hook & off-hook background worker state
     private enum DragMode { None, Move, Resize }
@@ -97,11 +110,17 @@ public sealed class WindowManagerService : IDisposable
 
     private void UpdateMouseHookState()
     {
+        if (IsDisposed)
+            return;
+
         if (_uiContext != null && SynchronizationContext.Current != _uiContext)
         {
             _uiContext.Post(_ => UpdateMouseHookState(), null);
             return;
         }
+
+        if (IsDisposed)
+            return;
 
         bool needHook = _offScreenMovementEnabled || !_snapshots.IsEmpty;
         if (needHook && _mouseHook == IntPtr.Zero)
@@ -118,7 +137,7 @@ public sealed class WindowManagerService : IDisposable
 
     private void OnWinEvent(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
     {
-        if (hwnd == IntPtr.Zero || idObject != 0 || idChild != 0)
+        if (IsDisposed || hwnd == IntPtr.Zero || idObject != 0 || idChild != 0)
             return;
 
         if (!_snapshots.TryGetValue(hwnd, out var snapshot))
@@ -153,7 +172,7 @@ public sealed class WindowManagerService : IDisposable
 
     private IntPtr OnLowLevelMouse(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0)
+        if (nCode >= 0 && !IsDisposed)
         {
             int msg = wParam.ToInt32();
 
@@ -167,7 +186,7 @@ public sealed class WindowManagerService : IDisposable
                         _pendingMoveCursor = pt;
                         _pendingDragMove = true;
                     }
-                    _dragSignal.Set();
+                    TrySignalDragWorker();
                 }
             }
             else if (msg == Win32.WM_LBUTTONUP && _dragMode == DragMode.Move)
@@ -216,7 +235,7 @@ public sealed class WindowManagerService : IDisposable
                             _pendingDragMove = false;
                             _pendingDragEnd = false;
                         }
-                        _dragSignal.Set();
+                        TrySignalDragWorker();
                         return new IntPtr(1);
                     }
                 }
@@ -235,95 +254,154 @@ public sealed class WindowManagerService : IDisposable
             _pendingDragEnd = true;
             _pendingDragMove = false;
         }
-        _dragSignal.Set();
+        TrySignalDragWorker();
+    }
+
+    private void TrySignalDragWorker(bool forceDuringDispose = false)
+    {
+        lock (_signalSync)
+        {
+            if (_signalDisposed || (!forceDuringDispose && IsDisposed))
+                return;
+            _dragSignal.Set();
+        }
+    }
+
+    private void DisposeDragSignal()
+    {
+        lock (_signalSync)
+        {
+            if (_signalDisposed)
+                return;
+            _signalDisposed = true;
+            _dragSignal.Dispose();
+        }
+    }
+
+    internal void SetActiveDragStateForTest(IntPtr hwnd)
+    {
+        _dragHwnd = hwnd;
+        _dragMode = DragMode.Move;
+    }
+
+    internal IntPtr SimulateMouseHookForTest(int msg, int x, int y)
+    {
+        var info = new Win32.MSLLHOOKSTRUCT
+        {
+            pt = new Win32.POINT { X = x, Y = y }
+        };
+        IntPtr ptr = Marshal.AllocHGlobal(Marshal.SizeOf<Win32.MSLLHOOKSTRUCT>());
+        try
+        {
+            Marshal.StructureToPtr(info, ptr, false);
+            return OnLowLevelMouse(0, new IntPtr(msg), ptr);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(ptr);
+        }
     }
 
     private void DragWorkerLoop()
     {
-        while (!_disposed)
+        try
         {
-            _dragSignal.WaitOne();
-            if (_disposed) break;
-
-            bool doStart = false, doMove = false, doEnd = false;
-            IntPtr startHwnd = IntPtr.Zero;
-            DragMode startMode = DragMode.None;
-            Win32.POINT startCursor = default, moveCursor = default;
-
-            lock (_dragSync)
+            while (!IsDisposed)
             {
-                if (_pendingDragEnd)
-                {
-                    doEnd = true;
-                    _pendingDragEnd = false;
-                    _pendingDragStart = false;
-                    _pendingDragMove = false;
-                }
-                if (_pendingDragStart)
-                {
-                    doStart = true;
-                    startHwnd = _pendingStartHwnd;
-                    startMode = _pendingStartMode;
-                    startCursor = _pendingStartCursor;
-                    _pendingDragStart = false;
-                }
-                if (_pendingDragMove)
-                {
-                    doMove = true;
-                    moveCursor = _pendingMoveCursor;
-                    _pendingDragMove = false;
-                }
-            }
+                _dragSignal.WaitOne();
+                if (IsDisposed) break;
 
-            if (doEnd)
-            {
-                _workerDragHwnd = IntPtr.Zero;
-                _workerDragMode = DragMode.None;
-                continue;
-            }
+                WorkerStepHook?.Invoke();
 
-            if (doStart && startHwnd != IntPtr.Zero && CanManageWindow(startHwnd))
-            {
-                CaptureSnapshotIfNeeded(startHwnd);
-                if (Win32.IsZoomed(startHwnd))
-                    Win32.ShowWindow(startHwnd, Win32.SW_RESTORE);
+                bool doStart = false, doMove = false, doEnd = false;
+                IntPtr startHwnd = IntPtr.Zero;
+                DragMode startMode = DragMode.None;
+                Win32.POINT startCursor = default, moveCursor = default;
 
-                if (Win32.GetWindowRect(startHwnd, out var rect))
+                lock (_dragSync)
                 {
-                    _workerDragHwnd = startHwnd;
-                    _workerDragMode = startMode;
-                    _workerStartCursor = startCursor;
-                    _workerStartRect = rect;
+                    if (_pendingDragEnd)
+                    {
+                        doEnd = true;
+                        _pendingDragEnd = false;
+                        _pendingDragStart = false;
+                        _pendingDragMove = false;
+                    }
+                    if (_pendingDragStart)
+                    {
+                        doStart = true;
+                        startHwnd = _pendingStartHwnd;
+                        startMode = _pendingStartMode;
+                        startCursor = _pendingStartCursor;
+                        _pendingDragStart = false;
+                    }
+                    if (_pendingDragMove)
+                    {
+                        doMove = true;
+                        moveCursor = _pendingMoveCursor;
+                        _pendingDragMove = false;
+                    }
                 }
-            }
 
-            if (doMove && _workerDragHwnd != IntPtr.Zero && _workerDragMode != DragMode.None)
-            {
-                if (!Win32.IsWindow(_workerDragHwnd))
+                if (doEnd)
                 {
                     _workerDragHwnd = IntPtr.Zero;
                     _workerDragMode = DragMode.None;
                     continue;
                 }
 
-                int dx = moveCursor.X - _workerStartCursor.X;
-                int dy = moveCursor.Y - _workerStartCursor.Y;
+                if (doStart && startHwnd != IntPtr.Zero && CanManageWindow(startHwnd))
+                {
+                    CaptureSnapshotIfNeeded(startHwnd);
+                    if (Win32.IsZoomed(startHwnd))
+                        Win32.ShowWindow(startHwnd, Win32.SW_RESTORE);
 
-                if (_workerDragMode == DragMode.Move)
-                {
-                    int newX = _workerStartRect.Left + dx;
-                    int newY = _workerStartRect.Top + dy;
-                    Win32.SetWindowPos(_workerDragHwnd, IntPtr.Zero, newX, newY, 0, 0,
-                        Win32.SWP_NOSIZE | Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE | Win32.SWP_NOSENDCHANGING | Win32.SWP_ASYNCWINDOWPOS);
+                    if (Win32.GetWindowRect(startHwnd, out var rect))
+                    {
+                        _workerDragHwnd = startHwnd;
+                        _workerDragMode = startMode;
+                        _workerStartCursor = startCursor;
+                        _workerStartRect = rect;
+                    }
                 }
-                else if (_workerDragMode == DragMode.Resize)
+
+                if (doMove && _workerDragHwnd != IntPtr.Zero && _workerDragMode != DragMode.None)
                 {
-                    int newW = Math.Max(180, _workerStartRect.Width + dx);
-                    int newH = Math.Max(120, _workerStartRect.Height + dy);
-                    Win32.SetWindowPos(_workerDragHwnd, IntPtr.Zero, 0, 0, newW, newH,
-                        Win32.SWP_NOMOVE | Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE | Win32.SWP_NOSENDCHANGING | Win32.SWP_ASYNCWINDOWPOS);
+                    if (!Win32.IsWindow(_workerDragHwnd))
+                    {
+                        _workerDragHwnd = IntPtr.Zero;
+                        _workerDragMode = DragMode.None;
+                        continue;
+                    }
+
+                    int dx = moveCursor.X - _workerStartCursor.X;
+                    int dy = moveCursor.Y - _workerStartCursor.Y;
+
+                    if (_workerDragMode == DragMode.Move)
+                    {
+                        int newX = _workerStartRect.Left + dx;
+                        int newY = _workerStartRect.Top + dy;
+                        Win32.SetWindowPos(_workerDragHwnd, IntPtr.Zero, newX, newY, 0, 0,
+                            Win32.SWP_NOSIZE | Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE | Win32.SWP_NOSENDCHANGING | Win32.SWP_ASYNCWINDOWPOS);
+                    }
+                    else if (_workerDragMode == DragMode.Resize)
+                    {
+                        int newW = Math.Max(180, _workerStartRect.Width + dx);
+                        int newH = Math.Max(120, _workerStartRect.Height + dy);
+                        Win32.SetWindowPos(_workerDragHwnd, IntPtr.Zero, 0, 0, newW, newH,
+                            Win32.SWP_NOMOVE | Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE | Win32.SWP_NOSENDCHANGING | Win32.SWP_ASYNCWINDOWPOS);
+                    }
                 }
             }
+        }
+        catch (Exception ex)
+        {
+            LastWorkerException = ex;
+        }
+        finally
+        {
+            if (IsDisposed)
+                DisposeDragSignal();
         }
     }
 
@@ -762,18 +840,8 @@ public sealed class WindowManagerService : IDisposable
             Win32.SWP_NOZORDER | Win32.SWP_SHOWWINDOW | Win32.SWP_FRAMECHANGED);
     }
 
-    public void Dispose()
+    private void UnhookAllHooks()
     {
-        if (_disposed) return;
-        _disposed = true;
-
-        _dragSignal.Set();
-        if (_dragWorkerThread.IsAlive)
-            _dragWorkerThread.Join(500);
-        _dragSignal.Dispose();
-
-        RestoreAllWindows();
-
         if (_mouseHook != IntPtr.Zero)
         {
             Win32.UnhookWindowsHookEx(_mouseHook);
@@ -788,6 +856,23 @@ public sealed class WindowManagerService : IDisposable
         {
             Win32.UnhookWinEvent(_destroyHook);
             _destroyHook = IntPtr.Zero;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        UnhookAllHooks();
+
+        BeforeRestoreInDisposeHook?.Invoke();
+        RestoreAllWindows();
+
+        TrySignalDragWorker(forceDuringDispose: true);
+        if (!_dragWorkerThread.IsAlive || _dragWorkerThread.Join(5000))
+        {
+            DisposeDragSignal();
         }
     }
 }
