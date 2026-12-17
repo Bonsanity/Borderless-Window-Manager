@@ -14,17 +14,43 @@ internal static class Program
     private static int _failed;
 
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
 
+        string? filter = null;
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i] == "--filter")
+                filter = args[i + 1];
+        }
+
         Console.WriteLine("=== Borderless Window Manager Integration & Unit Test Suite ===\n");
 
-        RunTest("Split math: 50/50 and 70/30 horizontal + negative-X monitor", TestSplitMath);
-        RunTest("Settings persistence & hotkey binding formatting", TestSettingsAndHotkeys);
-        RunTest("BrowserBridgeServer WebSocket handshake & command delivery", () => TestWebSocketBridgeAsync().GetAwaiter().GetResult());
-        RunTest("Win32 off-screen negative X/Y, borderless, split (50/50 & 70/30), focus switch, and restore-on-exit", TestRealWinFormsAndEdgeScenarios);
-        RunTest("MV3 Companion Extension end-to-end with Edge & BrowserBridgeServer", () => TestExtensionEndToEndAsync().GetAwaiter().GetResult());
+        var tests = new (string Name, Action Body)[]
+        {
+            ("Split math: 50/50 and 70/30 horizontal + negative-X monitor", TestSplitMath),
+            ("Settings persistence & hotkey binding formatting", TestSettingsAndHotkeys),
+            ("BrowserBridgeServer WebSocket handshake & command delivery", () => TestWebSocketBridgeAsync().GetAwaiter().GetResult()),
+            ("Tray startup survives bridge port conflict without crashing or leaking WindowManagerService", UiRegressionTests.TestTrayStartupPortConflictDoesNotCrash),
+            ("Win32 off-screen negative X/Y, borderless, split (50/50 & 70/30), focus switch, and restore-on-exit", TestRealWinFormsAndEdgeScenarios),
+            ("MV3 Companion Extension end-to-end with Edge & BrowserBridgeServer", () => TestExtensionEndToEndAsync().GetAwaiter().GetResult())
+        };
+
+        int ran = 0;
+        foreach (var (name, body) in tests)
+        {
+            if (filter != null && !name.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                continue;
+            ran++;
+            RunTest(name, body);
+        }
+
+        if (ran == 0)
+        {
+            Console.WriteLine($"No tests matched filter '{filter}'.");
+            return 1;
+        }
 
         Console.WriteLine($"\nSummary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;

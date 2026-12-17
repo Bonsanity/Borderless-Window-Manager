@@ -19,6 +19,7 @@ public sealed class BrowserBridgeServer : IDisposable
     public event Action<int>? ClientCountChanged;
     public int ConnectedClientCount => _clients.Count;
     public int Port => _port;
+    public bool IsListening => _listener != null && _cts != null && !_cts.IsCancellationRequested;
 
     public BrowserBridgeServer(int port = 47832)
     {
@@ -28,10 +29,24 @@ public sealed class BrowserBridgeServer : IDisposable
     public void Start()
     {
         if (_cts != null) return;
-        _cts = new CancellationTokenSource();
-        _listener = new TcpListener(IPAddress.Loopback, _port);
-        _listener.Start();
-        _acceptLoopTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
+        var cts = new CancellationTokenSource();
+        TcpListener? listener = null;
+        try
+        {
+            listener = new TcpListener(IPAddress.Loopback, _port);
+            listener.Start();
+        }
+        catch
+        {
+            try { listener?.Stop(); } catch { }
+            listener?.Dispose();
+            cts.Dispose();
+            throw;
+        }
+
+        _cts = cts;
+        _listener = listener;
+        _acceptLoopTask = Task.Run(() => AcceptLoopAsync(cts.Token));
     }
 
     private async Task AcceptLoopAsync(CancellationToken ct)
