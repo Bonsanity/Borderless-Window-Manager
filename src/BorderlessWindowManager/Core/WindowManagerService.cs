@@ -58,6 +58,7 @@ public sealed class WindowManagerService : IDisposable
     }
 
     public IReadOnlyCollection<WindowStateSnapshot> ManagedWindows => _snapshots.Values.ToArray();
+    internal bool IsDisposed => _disposed;
 
     public WindowManagerService()
     {

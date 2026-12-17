@@ -1,6 +1,7 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.Net.Sockets;
 using System.Windows.Forms;
 using BorderlessWindowManager.Config;
 using BorderlessWindowManager.Core;
@@ -19,57 +20,117 @@ public sealed class TrayApplicationContext : ApplicationContext
     private readonly Icon _trayIcon;
     private readonly ToolStripMenuItem _mnuOffScreen;
     private readonly ToolStripMenuItem _mnuStatus;
+    private readonly bool _bridgePortConflict;
+
+    internal bool IsBridgeListening => _bridge.IsListening;
+    internal string? StartupWarning { get; }
+    internal string StatusMenuText => _mnuStatus.Text ?? string.Empty;
 
     public TrayApplicationContext()
+        : this(AppSettings.Load())
     {
-        _settings = AppSettings.Load();
-        _windowManager = new WindowManagerService
+    }
+
+    internal TrayApplicationContext(AppSettings settings, Action<WindowManagerService>? onWindowManagerCreated = null)
+    {
+        WindowManagerService? windowManager = null;
+        BrowserBridgeServer? bridge = null;
+        WindowCoordinator? coordinator = null;
+        HotkeyManager? hotkeyManager = null;
+        Icon? trayIcon = null;
+        ContextMenuStrip? menu = null;
+        NotifyIcon? notifyIcon = null;
+
+        try
         {
-            OffScreenMovementEnabled = _settings.OffScreenMovementDefault
-        };
-        _bridge = new BrowserBridgeServer(_settings.BridgePort);
-        _bridge.Start();
+            _settings = settings;
+            windowManager = new WindowManagerService
+            {
+                OffScreenMovementEnabled = _settings.OffScreenMovementDefault
+            };
+            _windowManager = windowManager;
+            onWindowManagerCreated?.Invoke(windowManager);
 
-        _splitService = new SplitScreenService(_windowManager);
-        _coordinator = new WindowCoordinator(_windowManager, _bridge, _splitService);
-        _hotkeyManager = new HotkeyManager();
+            bridge = new BrowserBridgeServer(_settings.BridgePort);
+            _bridge = bridge;
+            string? bridgeWarning = null;
+            try
+            {
+                bridge.Start();
+            }
+            catch (SocketException ex)
+            {
+                _bridgePortConflict = true;
+                bridgeWarning = $"Browser bridge port {_settings.BridgePort} is already in use ({ex.SocketErrorCode}); extension sync is disabled.";
+            }
 
-        _trayIcon = CreateAppIcon();
-        _mnuOffScreen = new ToolStripMenuItem("Enable Off-Screen Positioning")
-        {
-            Checked = _windowManager.OffScreenMovementEnabled,
-            CheckOnClick = false
-        };
-        _mnuStatus = new ToolStripMenuItem("Modified Windows: 0  |  Bridge: Waiting")
-        {
-            Enabled = false
-        };
+            _splitService = new SplitScreenService(windowManager);
+            coordinator = new WindowCoordinator(windowManager, bridge, _splitService);
+            _coordinator = coordinator;
+            hotkeyManager = new HotkeyManager();
+            _hotkeyManager = hotkeyManager;
 
-        var menu = BuildContextMenu();
-        _notifyIcon = new NotifyIcon
-        {
-            Icon = _trayIcon,
-            Text = "Borderless Window Manager",
-            ContextMenuStrip = menu,
-            Visible = true
-        };
-        _notifyIcon.DoubleClick += async (_, _) => await _coordinator.ToggleWindowedFullscreenAsync();
+            trayIcon = CreateAppIcon();
+            _trayIcon = trayIcon;
+            _mnuOffScreen = new ToolStripMenuItem("Enable Off-Screen Positioning")
+            {
+                Checked = _windowManager.OffScreenMovementEnabled,
+                CheckOnClick = false
+            };
+            _mnuStatus = new ToolStripMenuItem("Modified Windows: 0  |  Bridge: Waiting")
+            {
+                Enabled = false
+            };
 
-        _coordinator.NotifyUser += ShowBalloon;
-        _windowManager.WindowStateChanged += (_, _) => UpdateStatusText();
-        _bridge.ClientCountChanged += _ => MarshalUi(UpdateStatusText);
-        _hotkeyManager.HotkeyPressed += async action => await HandleHotkeyAsync(action);
+            menu = BuildContextMenu();
+            notifyIcon = new NotifyIcon
+            {
+                Icon = _trayIcon,
+                Text = "Borderless Window Manager",
+                ContextMenuStrip = menu,
+                Visible = true
+            };
+            _notifyIcon = notifyIcon;
+            _notifyIcon.DoubleClick += async (_, _) => await _coordinator.ToggleWindowedFullscreenAsync();
 
-        var failures = _hotkeyManager.ApplySettings(_settings);
-        UpdateStatusText();
+            _coordinator.NotifyUser += ShowBalloon;
+            _windowManager.WindowStateChanged += (_, _) => UpdateStatusText();
+            _bridge.ClientCountChanged += _ => MarshalUi(UpdateStatusText);
+            _hotkeyManager.HotkeyPressed += async action => await HandleHotkeyAsync(action);
 
-        if (failures.Count > 0)
-        {
-            ShowBalloon($"Some shortcuts could not register (already in use):\n{string.Join(", ", failures)}", ToolTipIcon.Warning);
+            var failures = _hotkeyManager.ApplySettings(_settings);
+            UpdateStatusText();
+
+            var warnings = new List<string>();
+            if (bridgeWarning != null)
+                warnings.Add(bridgeWarning);
+            if (failures.Count > 0)
+                warnings.Add($"Some shortcuts could not register (already in use):\n{string.Join(", ", failures)}");
+
+            if (warnings.Count > 0)
+            {
+                StartupWarning = string.Join("\n", warnings);
+                ShowBalloon(StartupWarning, ToolTipIcon.Warning);
+            }
+            else if (_settings.ShowNotifications)
+            {
+                ShowBalloon($"Running in tray.\nFullscreen: {_settings.ToggleWindowedFullscreen} | Split: {_settings.SplitFiftyFifty}");
+            }
         }
-        else if (_settings.ShowNotifications)
+        catch
         {
-            ShowBalloon($"Running in tray.\nFullscreen: {_settings.ToggleWindowedFullscreen} | Split: {_settings.SplitFiftyFifty}");
+            if (notifyIcon != null)
+            {
+                notifyIcon.Visible = false;
+                notifyIcon.Dispose();
+            }
+            menu?.Dispose();
+            trayIcon?.Dispose();
+            hotkeyManager?.Dispose();
+            coordinator?.Dispose();
+            bridge?.Dispose();
+            windowManager?.Dispose();
+            throw;
         }
     }
 
@@ -210,9 +271,12 @@ public sealed class TrayApplicationContext : ApplicationContext
     {
         int modified = _windowManager.ManagedWindows.Count;
         int bridgeCount = _bridge.ConnectedClientCount;
-        string bridgeLabel = bridgeCount > 0 ? $"Connected ({bridgeCount})" : "Standby";
+        string bridgeLabel = _bridgePortConflict
+            ? "Unavailable (Port Conflict)"
+            : bridgeCount > 0 ? $"Connected ({bridgeCount})" : "Standby";
         _mnuStatus.Text = $"Tracked Windows: {modified}  |  Extension: {bridgeLabel}";
-        _notifyIcon.Text = $"Borderless Window Manager ({modified} tracked, Ext: {bridgeLabel})";
+        string notifyBridge = _bridgePortConflict ? "Port Conflict" : bridgeLabel;
+        _notifyIcon.Text = $"Borderless Window Manager ({modified} tracked, Ext: {notifyBridge})";
     }
 
     private void ShowBalloon(string text) => ShowBalloon(text, ToolTipIcon.Info);
