@@ -527,6 +527,20 @@ public sealed class WindowManagerService : IDisposable
         return bestChild != IntPtr.Zero;
     }
 
+    private static Win32.RECT ResolveCurrentVisibleBounds(IntPtr hwnd, WindowStateSnapshot snapshot)
+    {
+        if (snapshot.UsesRegionCrop && Win32.GetWindowRect(hwnd, out var winRect))
+        {
+            int left = winRect.Left + snapshot.CropLeft;
+            int top = winRect.Top + snapshot.CropTop;
+            int right = Math.Max(left + 10, winRect.Right - snapshot.CropRight);
+            int bottom = Math.Max(top + 10, winRect.Bottom - snapshot.CropBottom);
+            return new Win32.RECT { Left = left, Top = top, Right = right, Bottom = bottom };
+        }
+
+        return Win32.GetDwmFrameBounds(hwnd);
+    }
+
     public bool EnableBorderless(IntPtr hwnd, WindowModificationMode targetMode = WindowModificationMode.Borderless, Win32.RECT? desiredVisibleRect = null)
     {
         if (!CanManageWindow(hwnd))
@@ -542,8 +556,10 @@ public sealed class WindowManagerService : IDisposable
             Thread.Sleep(50);
         }
 
-        // Determine desired visible bounds before modifying styles
-        Win32.RECT targetVisible = desiredVisibleRect ?? Win32.GetDwmFrameBounds(hwnd);
+        // Determine desired visible bounds before modifying styles.
+        // If already region-cropped, derive visible bounds by insetting the current window rect
+        // rather than reading DWM frame bounds, which already include the off-screen crop offset.
+        Win32.RECT targetVisible = desiredVisibleRect ?? ResolveCurrentVisibleBounds(hwnd, snapshot);
 
         // Measure browser viewport insets BEFORE stripping styles if not already cropped
         if (snapshot.IsBrowserWindow && !snapshot.UsesRegionCrop)

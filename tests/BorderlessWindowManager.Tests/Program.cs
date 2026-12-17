@@ -14,17 +14,26 @@ internal static class Program
     private static int _failed;
 
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+        string? filter = args.Length >= 2 && args[0] == "--filter" ? args[1] : null;
 
         Console.WriteLine("=== Borderless Window Manager Integration & Unit Test Suite ===\n");
 
-        RunTest("Split math: 50/50 and 70/30 horizontal + negative-X monitor", TestSplitMath);
-        RunTest("Settings persistence & hotkey binding formatting", TestSettingsAndHotkeys);
-        RunTest("BrowserBridgeServer WebSocket handshake & command delivery", () => TestWebSocketBridgeAsync().GetAwaiter().GetResult());
-        RunTest("Win32 off-screen negative X/Y, borderless, split (50/50 & 70/30), focus switch, and restore-on-exit", TestRealWinFormsAndEdgeScenarios);
-        RunTest("MV3 Companion Extension end-to-end with Edge & BrowserBridgeServer", () => TestExtensionEndToEndAsync().GetAwaiter().GetResult());
+        void MaybeRun(string name, Action test)
+        {
+            if (filter != null && !name.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                return;
+            RunTest(name, test);
+        }
+
+        MaybeRun("Split math: 50/50 and 70/30 horizontal + negative-X monitor", TestSplitMath);
+        MaybeRun("Settings persistence & hotkey binding formatting", TestSettingsAndHotkeys);
+        MaybeRun("BrowserBridgeServer WebSocket handshake & command delivery", () => TestWebSocketBridgeAsync().GetAwaiter().GetResult());
+        MaybeRun("EnableBorderless Borderless -> WindowedFullscreen does not double-crop browser window", TestEnableBorderlessNoDoubleCrop);
+        MaybeRun("Win32 off-screen negative X/Y, borderless, split (50/50 & 70/30), focus switch, and restore-on-exit", TestRealWinFormsAndEdgeScenarios);
+        MaybeRun("MV3 Companion Extension end-to-end with Edge & BrowserBridgeServer", () => TestExtensionEndToEndAsync().GetAwaiter().GetResult());
 
         Console.WriteLine($"\nSummary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -439,6 +448,84 @@ internal static class Program
             }
             try { if (edgeProc != null && !edgeProc.HasExited) edgeProc.Kill(); } catch { }
             await Task.Delay(300);
+            try { Directory.Delete(tempProfile, true); } catch { }
+        }
+    }
+
+    private static void TestEnableBorderlessNoDoubleCrop()
+    {
+        string tempProfile = Path.Combine(Path.GetTempPath(), "bwm_i6_dc_" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempProfile);
+        string html = Path.Combine(tempProfile, "i6.html");
+        File.WriteAllText(html, "<!DOCTYPE html><html><head><title>BWM_Issue6_DoubleCrop</title></head><body><div>Double-crop test</div></body></html>");
+
+        Process? edgeProc = null;
+        IntPtr hwnd = IntPtr.Zero;
+        try
+        {
+            edgeProc = Process.Start(new ProcessStartInfo
+            {
+                FileName = @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                Arguments = $"--user-data-dir=\"{tempProfile}\" --no-first-run --no-default-browser-check --new-window \"{new Uri(html).AbsoluteUri}\"",
+                UseShellExecute = false
+            });
+
+            for (int i = 0; i < 40; i++)
+            {
+                Thread.Sleep(150);
+                hwnd = FindWindowByTitleContains("BWM_Issue6_DoubleCrop", "Chrome_WidgetWin_1");
+                if (hwnd != IntPtr.Zero)
+                    break;
+            }
+            Assert(hwnd != IntPtr.Zero, "Could not launch Edge test window for Issue #6");
+            Thread.Sleep(700);
+
+            using var wm = new WindowManagerService();
+            Assert(wm.MoveAndResizeRaw(hwnd, 100, 100, 900, 700), "Initial MoveAndResizeRaw failed");
+            Thread.Sleep(250);
+
+            Assert(wm.EnableBorderless(hwnd, WindowModificationMode.Borderless), "EnableBorderless(Borderless) failed");
+            Thread.Sleep(200);
+            var snap = wm.GetSnapshot(hwnd);
+            Assert(snap != null && snap.UsesRegionCrop, "Expected cropped browser snapshot after Borderless");
+            Win32.GetWindowRect(hwnd, out var afterBorderless);
+
+            Assert(wm.EnableBorderless(hwnd, WindowModificationMode.WindowedFullscreen), "EnableBorderless(WindowedFullscreen) failed");
+            Thread.Sleep(200);
+            Win32.GetWindowRect(hwnd, out var afterFullscreen);
+
+            Assert(
+                afterFullscreen.Left == afterBorderless.Left &&
+                afterFullscreen.Top == afterBorderless.Top &&
+                afterFullscreen.Width == afterBorderless.Width &&
+                afterFullscreen.Height == afterBorderless.Height,
+                $"Double-crop detected! Borderless={afterBorderless}, WindowedFullscreen={afterFullscreen} (crop=L:{snap!.CropLeft},T:{snap.CropTop},R:{snap.CropRight},B:{snap.CropBottom})");
+
+            // Also verify explicit desiredVisibleRect works cleanly when already cropped
+            var explicitVisible = Win32.RECT.FromXYWH(120, 120, 800, 600);
+            Assert(wm.EnableBorderless(hwnd, WindowModificationMode.WindowedFullscreen, explicitVisible), "EnableBorderless with explicit desiredVisibleRect failed");
+            Thread.Sleep(200);
+            Win32.GetWindowRect(hwnd, out var afterExplicit);
+            int visLeft = afterExplicit.Left + snap.CropLeft;
+            int visTop = afterExplicit.Top + snap.CropTop;
+            int visWidth = afterExplicit.Width - snap.CropLeft - snap.CropRight;
+            int visHeight = afterExplicit.Height - snap.CropTop - snap.CropBottom;
+            Assert(
+                Math.Abs(visLeft - explicitVisible.Left) <= 2 &&
+                Math.Abs(visTop - explicitVisible.Top) <= 2 &&
+                Math.Abs(visWidth - explicitVisible.Width) <= 2 &&
+                Math.Abs(visHeight - explicitVisible.Height) <= 2,
+                $"Explicit desiredVisibleRect mismatch when already cropped: got visible ({visLeft},{visTop},{visWidth}x{visHeight}) vs expected {explicitVisible}");
+        }
+        finally
+        {
+            if (hwnd != IntPtr.Zero)
+            {
+                Win32.GetWindowThreadProcessId(hwnd, out uint pid);
+                try { Process.GetProcessById((int)pid).Kill(); } catch { }
+            }
+            try { if (edgeProc != null && !edgeProc.HasExited) edgeProc.Kill(); } catch { }
+            Thread.Sleep(300);
             try { Directory.Delete(tempProfile, true); } catch { }
         }
     }
