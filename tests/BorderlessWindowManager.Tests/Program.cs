@@ -90,7 +90,30 @@ internal static class Program
         using var server = new BrowserBridgeServer(port);
         server.Start();
 
+        // 1. Missing Origin must be rejected
+        using (var noOriginClient = new ClientWebSocket())
+        {
+            bool rejected = false;
+            try { await noOriginClient.ConnectAsync(new Uri($"ws://127.0.0.1:{port}"), CancellationToken.None); }
+            catch (WebSocketException) { rejected = true; }
+            Assert(rejected, "Bridge accepted connection without Origin header");
+        }
+
+        // 2. Malicious web Origin must be rejected
+        using (var evilClient = new ClientWebSocket())
+        {
+            evilClient.Options.SetRequestHeader("Origin", "https://evil.example");
+            bool rejected = false;
+            try { await evilClient.ConnectAsync(new Uri($"ws://127.0.0.1:{port}"), CancellationToken.None); }
+            catch (WebSocketException) { rejected = true; }
+            Assert(rejected, "Bridge accepted connection from web Origin https://evil.example");
+        }
+
+        Assert(server.ConnectedClientCount == 0, "Rejected clients should not be tracked");
+
+        // 3. Valid extension Origin must be accepted
         using var client = new ClientWebSocket();
+        client.Options.SetRequestHeader("Origin", "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         await client.ConnectAsync(new Uri($"ws://127.0.0.1:{port}"), CancellationToken.None);
 
         // Wait briefly for server dictionary registration
@@ -303,17 +326,12 @@ internal static class Program
 
     private static async Task TestExtensionEndToEndAsync()
     {
-        // Note: Only runs on default port 47832 if not already bound by a running tray instance
-        using var bridge = new BrowserBridgeServer(47832);
-        try { bridge.Start(); }
-        catch
-        {
-            Console.WriteLine("  (Skipped: port 47832 already in use)");
-            return;
-        }
+        const int testBridgePort = 47834;
+        using var bridge = new BrowserBridgeServer(testBridgePort);
+        bridge.Start();
 
-        // Serve a local YouTube-shaped DOM page on 127.0.0.1:47833 (covered by extension host_permissions)
-        using var http = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 47833);
+        // Serve a local YouTube-shaped DOM page on 127.0.0.1:47835 (covered by extension host_permissions)
+        using var http = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 47835);
         http.Start();
         string pageTitle = "BWM_EXT_E2E_YT";
         bool sawEnter = false;
@@ -365,9 +383,17 @@ internal static class Program
             }
         });
 
-        string extDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "extension"));
+        string srcExtDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "extension"));
         string tempProfile = Path.Combine(Path.GetTempPath(), "bwm_ext_e2e_" + Guid.NewGuid().ToString("N")[..8]);
-        Directory.CreateDirectory(tempProfile);
+        string tempExtDir = Path.Combine(tempProfile, "ext");
+        Directory.CreateDirectory(tempExtDir);
+        foreach (string file in Directory.GetFiles(srcExtDir))
+        {
+            string content = File.ReadAllText(file);
+            if (Path.GetFileName(file) == "background.js")
+                content = content.Replace("47832", testBridgePort.ToString(), StringComparison.Ordinal);
+            File.WriteAllText(Path.Combine(tempExtDir, Path.GetFileName(file)), content);
+        }
 
         Process? edgeProc = null;
         IntPtr edgeHwnd = IntPtr.Zero;
@@ -376,7 +402,7 @@ internal static class Program
             edgeProc = Process.Start(new ProcessStartInfo
             {
                 FileName = @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-                Arguments = $"--user-data-dir=\"{tempProfile}\" --load-extension=\"{extDir}\" --no-first-run --no-default-browser-check --new-window \"http://127.0.0.1:47833/watch\"",
+                Arguments = $"--user-data-dir=\"{tempProfile}\" --load-extension=\"{tempExtDir}\" --no-first-run --no-default-browser-check --new-window \"http://127.0.0.1:47835/watch\"",
                 UseShellExecute = false
             });
 

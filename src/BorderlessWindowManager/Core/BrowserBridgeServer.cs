@@ -66,12 +66,22 @@ public sealed class BrowserBridgeServer : IDisposable
             if (string.IsNullOrEmpty(requestText))
                 return;
 
-            string? secKey = ExtractHeader(requestText, "Sec-WebSocket-Key");
-            if (string.IsNullOrEmpty(secKey))
+            string? origin = ExtractHeader(requestText, "Origin");
+            if (!IsAllowedOrigin(origin))
             {
-                // Respond to simple HTTP health check
-                byte[] httpResp = Encoding.UTF8.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
-                await stream.WriteAsync(httpResp, ct).ConfigureAwait(false);
+                byte[] forbidden = Encoding.ASCII.GetBytes(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 16\r\nConnection: close\r\n\r\nForbidden Origin");
+                await stream.WriteAsync(forbidden, ct).ConfigureAwait(false);
+                return;
+            }
+
+            string? secKey = ExtractHeader(requestText, "Sec-WebSocket-Key");
+            string? upgrade = ExtractHeader(requestText, "Upgrade");
+            if (string.IsNullOrEmpty(secKey) || !string.Equals(upgrade, "websocket", StringComparison.OrdinalIgnoreCase))
+            {
+                byte[] badReq = Encoding.ASCII.GetBytes(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request");
+                await stream.WriteAsync(badReq, ct).ConfigureAwait(false);
                 return;
             }
 
@@ -190,6 +200,34 @@ public sealed class BrowserBridgeServer : IDisposable
         const string magic = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
         byte[] hash = SHA1.HashData(Encoding.ASCII.GetBytes(secKey + magic));
         return Convert.ToBase64String(hash);
+    }
+
+    public static bool IsAllowedOrigin(string? origin)
+    {
+        if (string.IsNullOrWhiteSpace(origin))
+            return false;
+
+        if (!Uri.TryCreate(origin.Trim(), UriKind.Absolute, out var uri))
+            return false;
+
+        if (!string.IsNullOrEmpty(uri.UserInfo) || uri.Port != -1)
+            return false;
+
+        if (uri.AbsolutePath is not ("" or "/") || !string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment))
+            return false;
+
+        if (uri.Scheme.Equals("chrome-extension", StringComparison.OrdinalIgnoreCase))
+        {
+            return uri.Host.Length == 32 && uri.Host.All(c => c is >= 'a' and <= 'p' or >= 'A' and <= 'P');
+        }
+
+        if (uri.Scheme.Equals("extension", StringComparison.OrdinalIgnoreCase))
+        {
+            return uri.Host.Length > 0 && uri.Host.Length <= 64 &&
+                   uri.Host.All(c => char.IsAsciiLetterOrDigit(c) || c == '-');
+        }
+
+        return false;
     }
 
     public void Dispose()
