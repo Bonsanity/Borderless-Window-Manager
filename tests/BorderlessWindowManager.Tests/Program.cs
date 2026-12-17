@@ -14,17 +14,27 @@ internal static class Program
     private static int _failed;
 
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
 
         Console.WriteLine("=== Borderless Window Manager Integration & Unit Test Suite ===\n");
 
-        RunTest("Split math: 50/50 and 70/30 horizontal + negative-X monitor", TestSplitMath);
-        RunTest("Settings persistence & hotkey binding formatting", TestSettingsAndHotkeys);
-        RunTest("BrowserBridgeServer WebSocket handshake & command delivery", () => TestWebSocketBridgeAsync().GetAwaiter().GetResult());
-        RunTest("Win32 off-screen negative X/Y, borderless, split (50/50 & 70/30), focus switch, and restore-on-exit", TestRealWinFormsAndEdgeScenarios);
-        RunTest("MV3 Companion Extension end-to-end with Edge & BrowserBridgeServer", () => TestExtensionEndToEndAsync().GetAwaiter().GetResult());
+        void MaybeRun(string name, Action test)
+        {
+            if (args.Length > 0 && !args.Any(a => name.Contains(a, StringComparison.OrdinalIgnoreCase)))
+                return;
+            RunTest(name, test);
+        }
+
+        MaybeRun("Split math: 50/50 and 70/30 horizontal + negative-X monitor", TestSplitMath);
+        MaybeRun("Settings persistence & hotkey binding formatting", TestSettingsAndHotkeys);
+        MaybeRun("HookState: secondary click during active drag does not overwrite or strand suppress", HookStateTests.TestSecondaryClickDuringActiveDragDoesNotOverwriteOrStrandSuppress);
+        MaybeRun("HookState: WM_MOUSEMOVE auto-ends stale drag when button-up missed", HookStateTests.TestMouseMoveAutoEndsStaleDragWhenButtonUpMissed);
+        MaybeRun("HookState: CanQuickDragWindow rejects tiny (<50x50) and elevated windows", HookStateTests.TestCanQuickDragWindowRejectsTinyAndElevatedWindows);
+        MaybeRun("BrowserBridgeServer WebSocket handshake & command delivery", () => TestWebSocketBridgeAsync().GetAwaiter().GetResult());
+        MaybeRun("Win32 off-screen negative X/Y, borderless, split (50/50 & 70/30), focus switch, and restore-on-exit", TestRealWinFormsAndEdgeScenarios);
+        MaybeRun("MV3 Companion Extension end-to-end with Edge & BrowserBridgeServer", () => TestExtensionEndToEndAsync().GetAwaiter().GetResult());
 
         Console.WriteLine($"\nSummary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
