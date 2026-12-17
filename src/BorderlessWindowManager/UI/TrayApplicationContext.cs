@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
@@ -17,12 +18,20 @@ public sealed class TrayApplicationContext : ApplicationContext
     private readonly HotkeyManager _hotkeyManager;
     private readonly NotifyIcon _notifyIcon;
     private readonly Icon _trayIcon;
-    private readonly ToolStripMenuItem _mnuOffScreen;
-    private readonly ToolStripMenuItem _mnuStatus;
+    private ToolStripMenuItem _mnuOffScreen;
+    private ToolStripMenuItem _mnuStatus;
+
+    internal ContextMenuStrip? ContextMenu => _notifyIcon.ContextMenuStrip;
+    internal WindowManagerService WindowManager => _windowManager;
 
     public TrayApplicationContext()
+        : this(AppSettings.Load())
     {
-        _settings = AppSettings.Load();
+    }
+
+    internal TrayApplicationContext(AppSettings settings)
+    {
+        _settings = settings;
         _windowManager = new WindowManagerService
         {
             OffScreenMovementEnabled = _settings.OffScreenMovementDefault
@@ -35,15 +44,6 @@ public sealed class TrayApplicationContext : ApplicationContext
         _hotkeyManager = new HotkeyManager();
 
         _trayIcon = CreateAppIcon();
-        _mnuOffScreen = new ToolStripMenuItem("Enable Off-Screen Positioning")
-        {
-            Checked = _windowManager.OffScreenMovementEnabled,
-            CheckOnClick = false
-        };
-        _mnuStatus = new ToolStripMenuItem("Modified Windows: 0  |  Bridge: Waiting")
-        {
-            Enabled = false
-        };
 
         var menu = BuildContextMenu();
         _notifyIcon = new NotifyIcon
@@ -73,9 +73,15 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
     }
 
+    [MemberNotNull(nameof(_mnuOffScreen), nameof(_mnuStatus))]
     private ContextMenuStrip BuildContextMenu()
     {
         var menu = new ContextMenuStrip();
+
+        _mnuStatus = new ToolStripMenuItem("Modified Windows: 0  |  Bridge: Waiting")
+        {
+            Enabled = false
+        };
 
         var mnuWindowedFs = new ToolStripMenuItem($"Toggle Windowed Fullscreen ({_settings.ToggleWindowedFullscreen})");
         mnuWindowedFs.Click += async (_, _) => await _coordinator.ToggleWindowedFullscreenAsync();
@@ -102,7 +108,12 @@ public sealed class TrayApplicationContext : ApplicationContext
         };
         mnuSplit.DropDownItems.AddRange([mnuSplit50, mnuSplit70, mnuSplit30, new ToolStripSeparator(), mnuSnapLeft, mnuSnapRight, new ToolStripSeparator(), mnuSplitCustom]);
 
-        _mnuOffScreen.ShortcutKeyDisplayString = _settings.ToggleOffScreenMovement.ToString();
+        _mnuOffScreen = new ToolStripMenuItem("Enable Off-Screen Positioning")
+        {
+            Checked = _windowManager.OffScreenMovementEnabled,
+            CheckOnClick = false,
+            ShortcutKeyDisplayString = _settings.ToggleOffScreenMovement.ToString()
+        };
         _mnuOffScreen.Click += (_, _) => ToggleOffScreenMode();
 
         var mnuPosition = new ToolStripMenuItem("Move / Resize Window (Custom Coordinates)...");
@@ -194,16 +205,22 @@ public sealed class TrayApplicationContext : ApplicationContext
         using var dlg = new SettingsForm(_settings);
         if (dlg.ShowDialog() == DialogResult.OK)
         {
-            var failures = _hotkeyManager.ApplySettings(_settings);
-            _notifyIcon.ContextMenuStrip?.Dispose();
-            _notifyIcon.ContextMenuStrip = BuildContextMenu();
-            UpdateStatusText();
-
-            if (failures.Count > 0)
-                ShowBalloon($"Saved, but could not register: {string.Join(", ", failures)}", ToolTipIcon.Warning);
-            else
-                ShowBalloon("Settings and hotkeys updated.");
+            ApplyUpdatedSettings();
         }
+    }
+
+    internal void ApplyUpdatedSettings()
+    {
+        var failures = _hotkeyManager.ApplySettings(_settings);
+        var oldMenu = _notifyIcon.ContextMenuStrip;
+        _notifyIcon.ContextMenuStrip = BuildContextMenu();
+        oldMenu?.Dispose();
+        UpdateStatusText();
+
+        if (failures.Count > 0)
+            ShowBalloon($"Saved, but could not register: {string.Join(", ", failures)}", ToolTipIcon.Warning);
+        else
+            ShowBalloon("Settings and hotkeys updated.");
     }
 
     private void UpdateStatusText()

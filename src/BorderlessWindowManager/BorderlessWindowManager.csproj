@@ -16,6 +16,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="BorderlessWindowManager.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Content Include="..\..\extension\**\*">
       <Link>extension\%(RecursiveDir)%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
