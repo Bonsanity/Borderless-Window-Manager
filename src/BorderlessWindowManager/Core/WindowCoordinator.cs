@@ -74,12 +74,13 @@ public sealed class WindowCoordinator : IDisposable
         var existing = _windowManager.GetSnapshot(hwnd);
         if (existing != null && existing.Mode == WindowModificationMode.WindowedFullscreen)
         {
+            string liveTitle = GetLiveTitle(hwnd, existing.Title);
             if (existing.IsBrowserWindow && _bridge.ConnectedClientCount > 0)
             {
-                await _bridge.SendCommandAsync("exit_fullscreen", existing.Title);
+                await _bridge.SendCommandAsync("exit_fullscreen", liveTitle);
             }
             _windowManager.RestoreWindow(hwnd);
-            NotifyUser?.Invoke($"Restored \"{Truncate(existing.Title)}\" to normal mode.");
+            NotifyUser?.Invoke($"Restored \"{Truncate(liveTitle)}\" to normal mode.");
             return;
         }
 
@@ -122,11 +123,12 @@ public sealed class WindowCoordinator : IDisposable
         var existing = _windowManager.GetSnapshot(hwnd);
         if (existing != null && existing.Mode != WindowModificationMode.None)
         {
+            string liveTitle = GetLiveTitle(hwnd, existing.Title);
             if (existing.Mode == WindowModificationMode.WindowedFullscreen && existing.IsBrowserWindow && _bridge.ConnectedClientCount > 0)
-                await _bridge.SendCommandAsync("exit_fullscreen", existing.Title);
+                await _bridge.SendCommandAsync("exit_fullscreen", liveTitle);
 
             _windowManager.RestoreWindow(hwnd);
-            NotifyUser?.Invoke($"Restored \"{Truncate(existing.Title)}\".");
+            NotifyUser?.Invoke($"Restored \"{Truncate(liveTitle)}\".");
             return;
         }
 
@@ -149,12 +151,13 @@ public sealed class WindowCoordinator : IDisposable
         var snapshot = _windowManager.GetSnapshot(hwnd);
         if (snapshot != null)
         {
+            string liveTitle = GetLiveTitle(hwnd, snapshot.Title);
             if (snapshot.Mode == WindowModificationMode.WindowedFullscreen && snapshot.IsBrowserWindow && _bridge.ConnectedClientCount > 0)
             {
-                await _bridge.SendCommandAsync("exit_fullscreen", snapshot.Title);
+                await _bridge.SendCommandAsync("exit_fullscreen", liveTitle);
             }
             _windowManager.RestoreWindow(hwnd);
-            NotifyUser?.Invoke($"Restored \"{Truncate(snapshot.Title)}\".");
+            NotifyUser?.Invoke($"Restored \"{Truncate(liveTitle)}\".");
         }
         else if (_windowManager.RecoverWindowToScreen(hwnd))
         {
@@ -169,7 +172,8 @@ public sealed class WindowCoordinator : IDisposable
         {
             foreach (var s in tracked.Where(x => x.IsBrowserWindow && x.Mode == WindowModificationMode.WindowedFullscreen))
             {
-                await _bridge.SendCommandAsync("exit_fullscreen", s.Title);
+                string liveTitle = GetLiveTitle(s.Hwnd, s.Title);
+                await _bridge.SendCommandAsync("exit_fullscreen", liveTitle);
             }
         }
 
@@ -205,6 +209,12 @@ public sealed class WindowCoordinator : IDisposable
         {
             NotifyUser?.Invoke("Failed to arrange one or both windows.");
         }
+    }
+
+    private static string GetLiveTitle(IntPtr hwnd, string fallback)
+    {
+        string liveTitle = Win32.GetWindowTitle(hwnd);
+        return string.IsNullOrWhiteSpace(liveTitle) ? fallback : liveTitle;
     }
 
     private static string Truncate(string s, int max = 42) =>
