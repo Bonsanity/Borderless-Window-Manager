@@ -20,22 +20,10 @@ public sealed class WindowManagerService : IDisposable
     private bool _disposed;
 
     // Alt-drag hook & off-hook background worker state
-    private enum DragMode { None, Move, Resize }
-    private DragMode _dragMode = DragMode.None;
-    private IntPtr _dragHwnd = IntPtr.Zero;
-    private bool _suppressNextRightUp;
-    private bool _suppressNextLeftUp;
-
-    private readonly object _dragSync = new();
+    private readonly MouseDragHookState _hookState = new();
+    private readonly Win32MouseHookInput _hookInput = new();
     private readonly AutoResetEvent _dragSignal = new(false);
     private readonly Thread _dragWorkerThread;
-    private bool _pendingDragStart;
-    private IntPtr _pendingStartHwnd;
-    private DragMode _pendingStartMode;
-    private Win32.POINT _pendingStartCursor;
-    private bool _pendingDragMove;
-    private Win32.POINT _pendingMoveCursor;
-    private bool _pendingDragEnd;
     private IntPtr _workerDragHwnd = IntPtr.Zero;
     private DragMode _workerDragMode = DragMode.None;
     private Win32.POINT _workerStartCursor;
@@ -151,91 +139,56 @@ public sealed class WindowManagerService : IDisposable
         }
     }
 
+    private sealed class Win32MouseHookInput : IMouseHookInput
+    {
+        public bool IsAltDown() => (Win32.GetAsyncKeyState(Win32.VK_MENU) & 0x8000) != 0;
+
+        public bool IsDragButtonDown(DragMode mode)
+        {
+            bool swapped = Win32.GetSystemMetrics(Win32.SM_SWAPBUTTON) != 0;
+            int vk = mode == DragMode.Move
+                ? (swapped ? Win32.VK_RBUTTON : Win32.VK_LBUTTON)
+                : (swapped ? Win32.VK_LBUTTON : Win32.VK_RBUTTON);
+            return (Win32.GetAsyncKeyState(vk) & 0x8000) != 0;
+        }
+
+        public IntPtr GetRootWindowAtPoint(Win32.POINT pt)
+        {
+            IntPtr hitHwnd = Win32.WindowFromPoint(pt);
+            return hitHwnd != IntPtr.Zero ? Win32.GetAncestor(hitHwnd, Win32.GA_ROOT) : IntPtr.Zero;
+        }
+
+        public bool CanQuickDrag(IntPtr rootHwnd) => CanQuickDragWindow(rootHwnd);
+    }
+
     private IntPtr OnLowLevelMouse(int nCode, IntPtr wParam, IntPtr lParam)
     {
         if (nCode >= 0)
         {
             int msg = wParam.ToInt32();
-
-            if (msg == Win32.WM_MOUSEMOVE)
+            if (msg is Win32.WM_MOUSEMOVE or Win32.WM_LBUTTONUP or Win32.WM_RBUTTONUP or Win32.WM_LBUTTONDOWN or Win32.WM_RBUTTONDOWN)
             {
-                if (_dragMode != DragMode.None && _dragHwnd != IntPtr.Zero)
+                if (msg != Win32.WM_MOUSEMOVE || _hookState.Mode != DragMode.None)
                 {
                     var pt = Marshal.PtrToStructure<Win32.MSLLHOOKSTRUCT>(lParam).pt;
-                    lock (_dragSync)
-                    {
-                        _pendingMoveCursor = pt;
-                        _pendingDragMove = true;
-                    }
-                    _dragSignal.Set();
-                }
-            }
-            else if (msg == Win32.WM_LBUTTONUP && _dragMode == DragMode.Move)
-            {
-                EndDragFromHook();
-                if (_suppressNextLeftUp)
-                {
-                    _suppressNextLeftUp = false;
-                    return new IntPtr(1);
-                }
-            }
-            else if (msg == Win32.WM_RBUTTONUP && _dragMode == DragMode.Resize)
-            {
-                EndDragFromHook();
-                if (_suppressNextRightUp)
-                {
-                    _suppressNextRightUp = false;
-                    return new IntPtr(1);
-                }
-            }
-            else if ((msg == Win32.WM_LBUTTONDOWN || msg == Win32.WM_RBUTTONDOWN) &&
-                     (Win32.GetAsyncKeyState(Win32.VK_MENU) & 0x8000) != 0)
-            {
-                var pt = Marshal.PtrToStructure<Win32.MSLLHOOKSTRUCT>(lParam).pt;
-                IntPtr hitHwnd = Win32.WindowFromPoint(pt);
-                IntPtr rootHwnd = hitHwnd != IntPtr.Zero ? Win32.GetAncestor(hitHwnd, Win32.GA_ROOT) : IntPtr.Zero;
-                if (rootHwnd != IntPtr.Zero && CanQuickDragWindow(rootHwnd))
-                {
-                    bool allowDrag = _offScreenMovementEnabled || _snapshots.ContainsKey(rootHwnd);
-                    if (allowDrag)
-                    {
-                        DragMode mode = msg == Win32.WM_LBUTTONDOWN ? DragMode.Move : DragMode.Resize;
-                        _dragHwnd = rootHwnd;
-                        _dragMode = mode;
-                        if (mode == DragMode.Move)
-                            _suppressNextLeftUp = true;
-                        else
-                            _suppressNextRightUp = true;
+                    bool suppress = _hookState.HandleMouseEvent(
+                        msg,
+                        pt,
+                        _offScreenMovementEnabled,
+                        hwnd => _snapshots.ContainsKey(hwnd),
+                        _hookInput,
+                        out bool signalWorker);
 
-                        lock (_dragSync)
-                        {
-                            _pendingStartHwnd = rootHwnd;
-                            _pendingStartMode = mode;
-                            _pendingStartCursor = pt;
-                            _pendingDragStart = true;
-                            _pendingDragMove = false;
-                            _pendingDragEnd = false;
-                        }
+                    if (signalWorker)
                         _dragSignal.Set();
+
+                    if (suppress)
                         return new IntPtr(1);
-                    }
                 }
             }
         }
 
         return Win32.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
-    }
-
-    private void EndDragFromHook()
-    {
-        _dragMode = DragMode.None;
-        _dragHwnd = IntPtr.Zero;
-        lock (_dragSync)
-        {
-            _pendingDragEnd = true;
-            _pendingDragMove = false;
-        }
-        _dragSignal.Set();
     }
 
     private void DragWorkerLoop()
@@ -245,35 +198,14 @@ public sealed class WindowManagerService : IDisposable
             _dragSignal.WaitOne();
             if (_disposed) break;
 
-            bool doStart = false, doMove = false, doEnd = false;
-            IntPtr startHwnd = IntPtr.Zero;
-            DragMode startMode = DragMode.None;
-            Win32.POINT startCursor = default, moveCursor = default;
-
-            lock (_dragSync)
-            {
-                if (_pendingDragEnd)
-                {
-                    doEnd = true;
-                    _pendingDragEnd = false;
-                    _pendingDragStart = false;
-                    _pendingDragMove = false;
-                }
-                if (_pendingDragStart)
-                {
-                    doStart = true;
-                    startHwnd = _pendingStartHwnd;
-                    startMode = _pendingStartMode;
-                    startCursor = _pendingStartCursor;
-                    _pendingDragStart = false;
-                }
-                if (_pendingDragMove)
-                {
-                    doMove = true;
-                    moveCursor = _pendingMoveCursor;
-                    _pendingDragMove = false;
-                }
-            }
+            _hookState.DequeuePending(
+                out bool doStart,
+                out IntPtr startHwnd,
+                out DragMode startMode,
+                out Win32.POINT startCursor,
+                out bool doMove,
+                out Win32.POINT moveCursor,
+                out bool doEnd);
 
             if (doEnd)
             {
@@ -327,25 +259,24 @@ public sealed class WindowManagerService : IDisposable
         }
     }
 
-    private static bool CanQuickDragWindow(IntPtr hwnd)
+    internal static bool CanQuickDragWindow(
+        IntPtr hwnd,
+        bool allowOwnProcess = false,
+        Func<IntPtr, bool>? isElevatedCheck = null)
     {
-        if (hwnd == IntPtr.Zero || !Win32.IsWindowVisible(hwnd) || Win32.IsWindowCloaked(hwnd))
+        if (!CanManageWindow(hwnd, allowOwnProcess))
             return false;
 
-        Win32.GetWindowThreadProcessId(hwnd, out uint pid);
-        if (pid == 0 || pid == Environment.ProcessId)
-            return false;
-
-        long style = Win32.GetWindowLongPtr(hwnd, Win32.GWL_STYLE).ToInt64();
-        if ((style & Win32.WS_CHILD) != 0)
-            return false;
-
-        string cls = Win32.GetWindowClassName(hwnd);
-        return cls is not ("Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd"
-            or "Windows.UI.Core.CoreWindow" or "NotifyIconOverflowWindow" or "TopLevelWindowForOverflowXamlIsland");
+        bool isElevated = isElevatedCheck != null
+            ? isElevatedCheck(hwnd)
+            : Win32.IsWindowProcessElevated(hwnd);
+        return !isElevated;
     }
 
-    public static bool CanManageWindow(IntPtr hwnd)
+    public static bool CanManageWindow(IntPtr hwnd) =>
+        CanManageWindow(hwnd, allowOwnProcess: false);
+
+    internal static bool CanManageWindow(IntPtr hwnd, bool allowOwnProcess)
     {
         if (hwnd == IntPtr.Zero || !Win32.IsWindow(hwnd) || !Win32.IsWindowVisible(hwnd))
             return false;
@@ -354,7 +285,7 @@ public sealed class WindowManagerService : IDisposable
             return false;
 
         Win32.GetWindowThreadProcessId(hwnd, out uint pid);
-        if (pid == 0 || pid == Environment.ProcessId)
+        if (pid == 0 || (!allowOwnProcess && pid == Environment.ProcessId))
             return false;
 
         long style = Win32.GetWindowLongPtr(hwnd, Win32.GWL_STYLE).ToInt64();

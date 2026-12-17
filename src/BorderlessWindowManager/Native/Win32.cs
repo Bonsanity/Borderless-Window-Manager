@@ -77,10 +77,18 @@ public static class Win32
     public const int WM_LBUTTONUP = 0x0202;
     public const int WM_RBUTTONDOWN = 0x0204;
     public const int WM_RBUTTONUP = 0x0205;
+    public const int VK_LBUTTON = 0x01;
+    public const int VK_RBUTTON = 0x02;
     public const int VK_MENU = 0x12; // Alt
+    public const int SM_SWAPBUTTON = 23;
 
     // GetAncestor flags
     public const uint GA_ROOT = 2;
+
+    // Process & token integrity inspection
+    public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    public const uint TOKEN_QUERY = 0x0008;
+    private const int TokenIntegrityLevel = 25;
 
     // WM_GETOBJECT for triggering Chromium LegacyRenderWidgetHostHWND creation
     public const uint WM_GETOBJECT = 0x003D;
@@ -237,6 +245,9 @@ public static class Win32
     [DllImport("user32.dll")]
     public static extern short GetAsyncKeyState(int vKey);
 
+    [DllImport("user32.dll")]
+    public static extern int GetSystemMetrics(int nIndex);
+
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
 
@@ -260,6 +271,29 @@ public static class Win32
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr GetModuleHandle(string? lpModuleName);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(IntPtr TokenHandle, int TokenInformationClass, IntPtr TokenInformation, int TokenInformationLength, out int ReturnLength);
+
+    [DllImport("advapi32.dll")]
+    private static extern IntPtr GetSidSubAuthorityCount(IntPtr pSid);
+
+    [DllImport("advapi32.dll")]
+    private static extern IntPtr GetSidSubAuthority(IntPtr pSid, uint nSubAuthority);
+
+    private static readonly Lazy<uint?> CurrentProcessIntegrityLevel = new(GetCurrentProcessIntegrityLevel);
 
     public static string GetWindowTitle(IntPtr hWnd)
     {
@@ -296,5 +330,93 @@ public static class Win32
         var info = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
         GetMonitorInfo(monitor, ref info);
         return info;
+    }
+
+    public static bool IsWindowProcessElevated(IntPtr hwnd)
+    {
+        GetWindowThreadProcessId(hwnd, out uint pid);
+        return pid == 0 || IsProcessHigherIntegrityOrInaccessible(pid);
+    }
+
+    public static bool IsProcessHigherIntegrityOrInaccessible(uint pid)
+    {
+        IntPtr hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (hProcess == IntPtr.Zero)
+            return true;
+
+        try
+        {
+            if (!OpenProcessToken(hProcess, TOKEN_QUERY, out IntPtr hToken))
+                return true;
+
+            try
+            {
+                uint? targetIl = GetTokenIntegrityLevel(hToken);
+                uint? currentIl = CurrentProcessIntegrityLevel.Value;
+                if (!targetIl.HasValue || !currentIl.HasValue)
+                    return true;
+
+                return targetIl.Value > currentIl.Value;
+            }
+            finally
+            {
+                CloseHandle(hToken);
+            }
+        }
+        finally
+        {
+            CloseHandle(hProcess);
+        }
+    }
+
+    private static uint? GetCurrentProcessIntegrityLevel()
+    {
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, out IntPtr hToken))
+            return null;
+
+        try
+        {
+            return GetTokenIntegrityLevel(hToken);
+        }
+        finally
+        {
+            CloseHandle(hToken);
+        }
+    }
+
+    private static uint? GetTokenIntegrityLevel(IntPtr hToken)
+    {
+        GetTokenInformation(hToken, TokenIntegrityLevel, IntPtr.Zero, 0, out int needed);
+        if (needed <= 0)
+            return null;
+
+        IntPtr buffer = Marshal.AllocHGlobal(needed);
+        try
+        {
+            if (!GetTokenInformation(hToken, TokenIntegrityLevel, buffer, needed, out _))
+                return null;
+
+            IntPtr pSid = Marshal.ReadIntPtr(buffer);
+            if (pSid == IntPtr.Zero)
+                return null;
+
+            IntPtr pCount = GetSidSubAuthorityCount(pSid);
+            if (pCount == IntPtr.Zero)
+                return null;
+
+            byte count = Marshal.ReadByte(pCount);
+            if (count == 0)
+                return null;
+
+            IntPtr pRid = GetSidSubAuthority(pSid, (uint)(count - 1));
+            if (pRid == IntPtr.Zero)
+                return null;
+
+            return unchecked((uint)Marshal.ReadInt32(pRid));
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
     }
 }
