@@ -19,10 +19,19 @@ public sealed class TrayApplicationContext : ApplicationContext
     private readonly Icon _trayIcon;
     private readonly ToolStripMenuItem _mnuOffScreen;
     private readonly ToolStripMenuItem _mnuStatus;
+    private readonly int _uiThreadId;
+    private readonly SynchronizationContext _uiSyncContext;
+    private readonly WindowsFormsSynchronizationContext? _ownedSyncContext;
+    private volatile bool _exited;
 
     public TrayApplicationContext()
+        : this(AppSettings.Load())
     {
-        _settings = AppSettings.Load();
+    }
+
+    internal TrayApplicationContext(AppSettings settings)
+    {
+        _settings = settings;
         _windowManager = new WindowManagerService
         {
             OffScreenMovementEnabled = _settings.OffScreenMovementDefault
@@ -46,6 +55,17 @@ public sealed class TrayApplicationContext : ApplicationContext
         };
 
         var menu = BuildContextMenu();
+        _uiThreadId = Environment.CurrentManagedThreadId;
+        if (SynchronizationContext.Current != null)
+        {
+            _uiSyncContext = SynchronizationContext.Current;
+        }
+        else
+        {
+            _ownedSyncContext = new WindowsFormsSynchronizationContext();
+            _uiSyncContext = _ownedSyncContext;
+        }
+
         _notifyIcon = new NotifyIcon
         {
             Icon = _trayIcon,
@@ -55,8 +75,8 @@ public sealed class TrayApplicationContext : ApplicationContext
         };
         _notifyIcon.DoubleClick += async (_, _) => await _coordinator.ToggleWindowedFullscreenAsync();
 
-        _coordinator.NotifyUser += ShowBalloon;
-        _windowManager.WindowStateChanged += (_, _) => UpdateStatusText();
+        _coordinator.NotifyUser += msg => MarshalUi(() => ShowBalloon(msg));
+        _windowManager.WindowStateChanged += (_, _) => MarshalUi(UpdateStatusText);
         _bridge.ClientCountChanged += _ => MarshalUi(UpdateStatusText);
         _hotkeyManager.HotkeyPressed += async action => await HandleHotkeyAsync(action);
 
@@ -226,15 +246,20 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     private void MarshalUi(Action action)
     {
-        var menu = _notifyIcon.ContextMenuStrip;
-        if (menu != null && menu.InvokeRequired && !menu.IsDisposed)
-        {
-            try { menu.BeginInvoke(action); } catch { }
-        }
-        else
+        if (_exited)
+            return;
+
+        if (Environment.CurrentManagedThreadId == _uiThreadId)
         {
             action();
+            return;
         }
+
+        _uiSyncContext.Post(_ =>
+        {
+            if (!_exited)
+                action();
+        }, null);
     }
 
     private static string ResolveExtensionFolderPath()
@@ -279,6 +304,7 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     protected override void ExitThreadCore()
     {
+        _exited = true;
         _notifyIcon.Visible = false;
         _hotkeyManager.Dispose();
         _coordinator.Dispose();
@@ -286,6 +312,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         _bridge.Dispose();
         _notifyIcon.Dispose();
         _trayIcon.Dispose();
+        _ownedSyncContext?.Dispose();
         base.ExitThreadCore();
     }
 }
