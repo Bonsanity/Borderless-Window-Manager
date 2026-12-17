@@ -33,11 +33,13 @@ public sealed class WindowStateSnapshot
 
     public WindowModificationMode Mode { get; set; }
     public DateTime ModifiedAtUtc { get; init; } = DateTime.UtcNow;
+    internal bool? IsBrowserOverride { get; set; }
 
     public bool IsBrowserWindow =>
-        ClassName == "Chrome_WidgetWin_1" &&
-        (ProcessName.Equals("msedge", StringComparison.OrdinalIgnoreCase) ||
-         ProcessName.Equals("chrome", StringComparison.OrdinalIgnoreCase) ||
-         ProcessName.Equals("brave", StringComparison.OrdinalIgnoreCase) ||
-         ProcessName.Equals("vivaldi", StringComparison.OrdinalIgnoreCase));
+        IsBrowserOverride ??
+        (ClassName == "Chrome_WidgetWin_1" &&
+         (ProcessName.Equals("msedge", StringComparison.OrdinalIgnoreCase) ||
+          ProcessName.Equals("chrome", StringComparison.OrdinalIgnoreCase) ||
+          ProcessName.Equals("brave", StringComparison.OrdinalIgnoreCase) ||
+          ProcessName.Equals("vivaldi", StringComparison.OrdinalIgnoreCase)));
 }

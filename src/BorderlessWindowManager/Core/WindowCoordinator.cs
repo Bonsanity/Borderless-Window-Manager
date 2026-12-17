@@ -74,12 +74,7 @@ public sealed class WindowCoordinator : IDisposable
         var existing = _windowManager.GetSnapshot(hwnd);
         if (existing != null && existing.Mode == WindowModificationMode.WindowedFullscreen)
         {
-            if (existing.IsBrowserWindow && _bridge.ConnectedClientCount > 0)
-            {
-                await _bridge.SendCommandAsync("exit_fullscreen", existing.Title);
-            }
-            _windowManager.RestoreWindow(hwnd);
-            NotifyUser?.Invoke($"Restored \"{Truncate(existing.Title)}\" to normal mode.");
+            await RestoreTrackedWindowAsync(hwnd, existing, $"Restored \"{Truncate(existing.Title)}\" to normal mode.");
             return;
         }
 
@@ -96,8 +91,12 @@ public sealed class WindowCoordinator : IDisposable
         {
             if (_bridge.ConnectedClientCount > 0)
             {
-                await _bridge.SendCommandAsync("enter_fullscreen", title);
-                NotifyUser?.Invoke($"Windowed fullscreen enabled for \"{Truncate(title)}\".");
+                bool sent = false;
+                try { sent = await _bridge.SendCommandAsync("enter_fullscreen", title); }
+                catch { }
+                NotifyUser?.Invoke(sent
+                    ? $"Windowed fullscreen enabled for \"{Truncate(title)}\"."
+                    : $"Browser frame removed for \"{Truncate(title)}\". Extension bridge did not respond.");
             }
             else
             {
@@ -122,11 +121,7 @@ public sealed class WindowCoordinator : IDisposable
         var existing = _windowManager.GetSnapshot(hwnd);
         if (existing != null && existing.Mode != WindowModificationMode.None)
         {
-            if (existing.Mode == WindowModificationMode.WindowedFullscreen && existing.IsBrowserWindow && _bridge.ConnectedClientCount > 0)
-                await _bridge.SendCommandAsync("exit_fullscreen", existing.Title);
-
-            _windowManager.RestoreWindow(hwnd);
-            NotifyUser?.Invoke($"Restored \"{Truncate(existing.Title)}\".");
+            await RestoreTrackedWindowAsync(hwnd, existing, $"Restored \"{Truncate(existing.Title)}\".");
             return;
         }
 
@@ -149,12 +144,7 @@ public sealed class WindowCoordinator : IDisposable
         var snapshot = _windowManager.GetSnapshot(hwnd);
         if (snapshot != null)
         {
-            if (snapshot.Mode == WindowModificationMode.WindowedFullscreen && snapshot.IsBrowserWindow && _bridge.ConnectedClientCount > 0)
-            {
-                await _bridge.SendCommandAsync("exit_fullscreen", snapshot.Title);
-            }
-            _windowManager.RestoreWindow(hwnd);
-            NotifyUser?.Invoke($"Restored \"{Truncate(snapshot.Title)}\".");
+            await RestoreTrackedWindowAsync(hwnd, snapshot, $"Restored \"{Truncate(snapshot.Title)}\".");
         }
         else if (_windowManager.RecoverWindowToScreen(hwnd))
         {
@@ -162,21 +152,47 @@ public sealed class WindowCoordinator : IDisposable
         }
     }
 
+    private async Task RestoreTrackedWindowAsync(IntPtr hwnd, WindowStateSnapshot snapshot, string notification)
+    {
+        bool shouldExitFs = snapshot.Mode == WindowModificationMode.WindowedFullscreen &&
+                            snapshot.IsBrowserWindow &&
+                            _bridge.ConnectedClientCount > 0;
+        string restoredTitle = snapshot.Title;
+
+        // Always restore Win32 window state before awaiting bridge I/O
+        _windowManager.RestoreWindow(hwnd);
+        NotifyUser?.Invoke(notification);
+
+        if (shouldExitFs)
+        {
+            try { await _bridge.SendCommandAsync("exit_fullscreen", restoredTitle); }
+            catch { /* Win32 state is already restored */ }
+        }
+    }
+
     public async Task EmergencyRestoreAllAsync()
     {
-        var tracked = _windowManager.ManagedWindows.ToArray();
-        if (_bridge.ConnectedClientCount > 0)
-        {
-            foreach (var s in tracked.Where(x => x.IsBrowserWindow && x.Mode == WindowModificationMode.WindowedFullscreen))
-            {
-                await _bridge.SendCommandAsync("exit_fullscreen", s.Title);
-            }
-        }
+        var browserTitles = _windowManager.ManagedWindows
+            .Where(x => x.IsBrowserWindow && x.Mode == WindowModificationMode.WindowedFullscreen)
+            .Select(x => x.Title)
+            .ToArray();
 
         int count = _windowManager.RestoreAllWindows();
         NotifyUser?.Invoke(count > 0
             ? $"Emergency restore completed ({count} window{(count == 1 ? "" : "s")} restored)."
             : "No modified windows to restore.");
+
+        if (_bridge.ConnectedClientCount > 0 && browserTitles.Length > 0)
+        {
+            try
+            {
+                await Task.WhenAll(browserTitles.Select(t => _bridge.SendCommandAsync("exit_fullscreen", t)));
+            }
+            catch
+            {
+                // Win32 state is already restored
+            }
+        }
     }
 
     public void ArrangeSplit(double primaryRatio, bool verticalStack = false)

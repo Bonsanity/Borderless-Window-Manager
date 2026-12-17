@@ -1,5 +1,8 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Net.WebSockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Windows.Forms;
 using BorderlessWindowManager.Config;
@@ -14,20 +17,51 @@ internal static class Program
     private static int _failed;
 
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
 
+        if (args.Contains("--child-window"))
+        {
+            using var form = new Form
+            {
+                Text = "BWM Test Child Window",
+                StartPosition = FormStartPosition.Manual,
+                Bounds = new System.Drawing.Rectangle(140, 120, 520, 380)
+            };
+            Application.Run(form);
+            return 0;
+        }
+
+        bool unitOnly = args.Contains("--unit") || args.Contains("--no-edge");
+        string? filter = null;
+        int filterIdx = Array.IndexOf(args, "--filter");
+        if (filterIdx >= 0 && filterIdx + 1 < args.Length)
+            filter = args[filterIdx + 1];
+
         Console.WriteLine("=== Borderless Window Manager Integration & Unit Test Suite ===\n");
 
-        RunTest("Split math: 50/50 and 70/30 horizontal + negative-X monitor", TestSplitMath);
-        RunTest("Settings persistence & hotkey binding formatting", TestSettingsAndHotkeys);
-        RunTest("BrowserBridgeServer WebSocket handshake & command delivery", () => TestWebSocketBridgeAsync().GetAwaiter().GetResult());
-        RunTest("Win32 off-screen negative X/Y, borderless, split (50/50 & 70/30), focus switch, and restore-on-exit", TestRealWinFormsAndEdgeScenarios);
-        RunTest("MV3 Companion Extension end-to-end with Edge & BrowserBridgeServer", () => TestExtensionEndToEndAsync().GetAwaiter().GetResult());
+        RunTestIfMatch("Split math: 50/50 and 70/30 horizontal + negative-X monitor", TestSplitMath, filter);
+        RunTestIfMatch("Settings persistence & hotkey binding formatting", TestSettingsAndHotkeys, filter);
+        RunTestIfMatch("BrowserBridgeServer WebSocket handshake & command delivery", () => TestWebSocketBridgeAsync().GetAwaiter().GetResult(), filter);
+        RunTestIfMatch("Bridge half-open HTTP timeout, stalled WS timeout & concurrent healthy delivery (Issue #1)", () => TestBridgeTimeoutsAndStalledClientAsync().GetAwaiter().GetResult(), filter);
+        RunTestIfMatch("WindowCoordinator restores Win32 state even when bridge fails or stalls (Issue #1)", () => TestWindowCoordinatorRestoresBeforeBridgeWaitAsync().GetAwaiter().GetResult(), filter);
+
+        if (!unitOnly)
+        {
+            RunTestIfMatch("Win32 off-screen negative X/Y, borderless, split (50/50 & 70/30), focus switch, and restore-on-exit", TestRealWinFormsAndEdgeScenarios, filter);
+            RunTestIfMatch("MV3 Companion Extension end-to-end with Edge & BrowserBridgeServer", () => TestExtensionEndToEndAsync().GetAwaiter().GetResult(), filter);
+        }
 
         Console.WriteLine($"\nSummary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
+    }
+
+    private static void RunTestIfMatch(string name, Action test, string? filter)
+    {
+        if (!string.IsNullOrEmpty(filter) && !name.Contains(filter, StringComparison.OrdinalIgnoreCase))
+            return;
+        RunTest(name, test);
     }
 
     private static void RunTest(string name, Action test)
@@ -131,6 +165,196 @@ internal static class Program
         Assert(received.Contains("enter_fullscreen") && received.Contains("YouTube"), $"Unexpected WS payload: {received}");
 
         await client.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", CancellationToken.None);
+    }
+
+    private static async Task TestBridgeTimeoutsAndStalledClientAsync()
+    {
+        // Part A: Half-open HTTP connection must be timed out and closed promptly
+        const int halfOpenPort = 48101;
+        using (var bridgeA = new BrowserBridgeServer(halfOpenPort))
+        {
+            bridgeA.Start();
+            using var halfClient = new TcpClient();
+            await halfClient.ConnectAsync(IPAddress.Loopback, halfOpenPort);
+            using var stream = halfClient.GetStream();
+            byte[] partial = Encoding.ASCII.GetBytes("GET / HTTP/1.1\r\nOrigin: chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n");
+            await stream.WriteAsync(partial);
+
+            var buf = new byte[128];
+            using var waitCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(4500));
+            bool closedByServer = false;
+            try
+            {
+                int r = await stream.ReadAsync(buf, waitCts.Token);
+                closedByServer = (r == 0);
+            }
+            catch (IOException)
+            {
+                closedByServer = true;
+            }
+            catch (OperationCanceledException)
+            {
+                closedByServer = false;
+            }
+
+            Assert(closedByServer, "Half-open HTTP client was not timed out and closed by BrowserBridgeServer within 4.5s");
+        }
+
+        // Part B: Stalled WebSocket client must time out and be dropped without hanging or blocking healthy clients
+        const int stalledPort = 48111;
+        using var bridgeB = new BrowserBridgeServer(stalledPort);
+        bridgeB.Start();
+
+        using var stalledTcp = new TcpClient { ReceiveBufferSize = 1024 };
+        await stalledTcp.ConnectAsync(IPAddress.Loopback, stalledPort);
+        using var ns = stalledTcp.GetStream();
+        string secKey = Convert.ToBase64String(Guid.NewGuid().ToByteArray());
+        string req =
+            $"GET / HTTP/1.1\r\nHost: 127.0.0.1:{stalledPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+            $"Origin: chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nSec-WebSocket-Key: {secKey}\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        await ns.WriteAsync(Encoding.ASCII.GetBytes(req));
+        var hdrBuf = new byte[1024];
+        int hdrLen = await ns.ReadAsync(hdrBuf);
+        string hdrResp = Encoding.ASCII.GetString(hdrBuf, 0, hdrLen);
+        Assert(hdrResp.Contains("101 Switching Protocols", StringComparison.Ordinal), $"Unexpected WS handshake response: {hdrResp}");
+
+        using var healthyClient = new ClientWebSocket();
+        healthyClient.Options.SetRequestHeader("Origin", "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        await healthyClient.ConnectAsync(new Uri($"ws://127.0.0.1:{stalledPort}"), CancellationToken.None);
+
+        for (int i = 0; i < 40 && bridgeB.ConnectedClientCount < 2; i++)
+            await Task.Delay(25);
+        Assert(bridgeB.ConnectedClientCount == 2, $"Expected 2 connected clients, got {bridgeB.ConnectedClientCount}");
+
+        string bigTitle = new string('A', 64 * 1024);
+        int droppedAtIter = -1;
+        int receivedCount = 0;
+        using var recvCts = new CancellationTokenSource();
+        var healthyReader = Task.Run(async () =>
+        {
+            var rbuf = new byte[128 * 1024];
+            try
+            {
+                while (!recvCts.IsCancellationRequested && healthyClient.State == WebSocketState.Open)
+                {
+                    var res = await healthyClient.ReceiveAsync(rbuf, recvCts.Token);
+                    if (res.MessageType == WebSocketMessageType.Close) break;
+                    if (res.EndOfMessage) Interlocked.Increment(ref receivedCount);
+                }
+            }
+            catch { }
+        });
+
+        for (int i = 0; i < 64; i++)
+        {
+            var sendTask = bridgeB.SendCommandAsync("enter_fullscreen", bigTitle);
+            var completed = await Task.WhenAny(sendTask, Task.Delay(4000));
+            Assert(completed == sendTask, $"SendCommandAsync hung >4000ms on stalled WebSocket client at iteration {i}");
+            bool sent = await sendTask;
+            Assert(sent, $"Expected healthy client to still receive command at iteration {i}");
+
+            if (bridgeB.ConnectedClientCount == 1)
+            {
+                droppedAtIter = i;
+                break;
+            }
+        }
+
+        await Task.Delay(150);
+        var healthyStateWhileConnected = healthyClient.State;
+        recvCts.Cancel();
+        await healthyReader;
+
+        Assert(droppedAtIter >= 0, $"Stalled WebSocket client was never dropped (ConnectedClientCount={bridgeB.ConnectedClientCount})");
+        Assert(healthyStateWhileConnected == WebSocketState.Open, $"Healthy client should remain Open, got {healthyStateWhileConnected}");
+        Assert(receivedCount > 0, "Healthy client did not receive commands while stalled client was connected");
+    }
+
+    private static async Task TestWindowCoordinatorRestoresBeforeBridgeWaitAsync()
+    {
+        const int port = 48121;
+        using var bridge = new BrowserBridgeServer(port);
+        bridge.Start();
+
+        using var client = new ClientWebSocket();
+        client.Options.SetRequestHeader("Origin", "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        await client.ConnectAsync(new Uri($"ws://127.0.0.1:{port}"), CancellationToken.None);
+        for (int i = 0; i < 40 && bridge.ConnectedClientCount == 0; i++)
+            await Task.Delay(25);
+        Assert(bridge.ConnectedClientCount == 1, "Expected 1 bridge client");
+
+        Process? childProc = null;
+        IntPtr childHwnd = IntPtr.Zero;
+        try
+        {
+            string exePath = Environment.ProcessPath ?? throw new InvalidOperationException("Missing ProcessPath");
+            childProc = Process.Start(new ProcessStartInfo
+            {
+                FileName = exePath,
+                Arguments = "--child-window",
+                UseShellExecute = false
+            });
+            Assert(childProc != null, "Failed to start child window process");
+
+            for (int i = 0; i < 40; i++)
+            {
+                await Task.Delay(100);
+                Win32.EnumWindows((h, _) =>
+                {
+                    if (!Win32.IsWindowVisible(h)) return true;
+                    Win32.GetWindowThreadProcessId(h, out uint pid);
+                    if (pid == childProc!.Id && WindowManagerService.CanManageWindow(h))
+                    {
+                        childHwnd = h;
+                        return false;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+                if (childHwnd != IntPtr.Zero) break;
+            }
+            Assert(childHwnd != IntPtr.Zero, "Could not locate child test window");
+
+            using var wm = new WindowManagerService();
+            var split = new SplitScreenService(wm);
+            using var coord = new WindowCoordinator(wm, bridge, split);
+
+            bool sawBridgeCall = false;
+            bool wasRestoredBeforeBridgeCall = false;
+            bridge.SendCommandOverrideForTest = async (cmd, _) =>
+            {
+                sawBridgeCall = true;
+                wasRestoredBeforeBridgeCall = !wm.IsWindowModified(childHwnd);
+                await Task.Delay(25);
+                throw new TimeoutException($"Simulated bridge failure for {cmd}");
+            };
+
+            // 1. RestoreSelectedWindowAsync restores Win32 state immediately and survives bridge exception
+            Assert(wm.EnableBorderless(childHwnd, WindowModificationMode.WindowedFullscreen), "EnableBorderless failed (1)");
+            wm.GetSnapshot(childHwnd)!.IsBrowserOverride = true;
+            await coord.RestoreSelectedWindowAsync(childHwnd);
+            Assert(sawBridgeCall && wasRestoredBeforeBridgeCall, "RestoreSelectedWindowAsync should restore Win32 window before awaiting bridge");
+            Assert(!wm.IsWindowModified(childHwnd), "Window remained modified after RestoreSelectedWindowAsync");
+
+            // 2. ToggleWindowedFullscreenAsync (exit) restores Win32 state immediately and survives bridge exception
+            sawBridgeCall = wasRestoredBeforeBridgeCall = false;
+            Assert(wm.EnableBorderless(childHwnd, WindowModificationMode.WindowedFullscreen), "EnableBorderless failed (2)");
+            wm.GetSnapshot(childHwnd)!.IsBrowserOverride = true;
+            await coord.ToggleWindowedFullscreenAsync(childHwnd);
+            Assert(sawBridgeCall && wasRestoredBeforeBridgeCall, "ToggleWindowedFullscreenAsync should restore Win32 window before awaiting bridge");
+            Assert(!wm.IsWindowModified(childHwnd), "Window remained modified after ToggleWindowedFullscreenAsync");
+
+            // 3. EmergencyRestoreAllAsync restores Win32 state immediately and survives bridge exception
+            sawBridgeCall = wasRestoredBeforeBridgeCall = false;
+            Assert(wm.EnableBorderless(childHwnd, WindowModificationMode.WindowedFullscreen), "EnableBorderless failed (3)");
+            wm.GetSnapshot(childHwnd)!.IsBrowserOverride = true;
+            await coord.EmergencyRestoreAllAsync();
+            Assert(sawBridgeCall && wasRestoredBeforeBridgeCall, "EmergencyRestoreAllAsync should restore Win32 windows before awaiting bridge");
+            Assert(wm.ManagedWindows.Count == 0, "ManagedWindows not empty after EmergencyRestoreAllAsync");
+        }
+        finally
+        {
+            try { if (childProc != null && !childProc.HasExited) childProc.Kill(); } catch { }
+        }
     }
 
     private static void TestRealWinFormsAndEdgeScenarios()

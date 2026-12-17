@@ -10,19 +10,45 @@ namespace BorderlessWindowManager.Core;
 
 public sealed class BrowserBridgeServer : IDisposable
 {
+    private static readonly TimeSpan DefaultHandshakeTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan DefaultSendTimeout = TimeSpan.FromSeconds(2);
+
+    private sealed class ClientEntry
+    {
+        public WebSocket Socket { get; }
+        public TcpClient TcpClient { get; }
+
+        public ClientEntry(WebSocket socket, TcpClient tcpClient)
+        {
+            Socket = socket;
+            TcpClient = tcpClient;
+        }
+    }
+
     private readonly int _port;
-    private readonly ConcurrentDictionary<Guid, WebSocket> _clients = new();
+    private readonly TimeSpan _handshakeTimeout;
+    private readonly TimeSpan _sendTimeout;
+    private readonly ConcurrentDictionary<Guid, ClientEntry> _clients = new();
     private CancellationTokenSource? _cts;
     private TcpListener? _listener;
     private Task? _acceptLoopTask;
+
+    internal Func<string, string?, Task<bool>>? SendCommandOverrideForTest { get; set; }
 
     public event Action<int>? ClientCountChanged;
     public int ConnectedClientCount => _clients.Count;
     public int Port => _port;
 
     public BrowserBridgeServer(int port = 47832)
+        : this(port, DefaultHandshakeTimeout, DefaultSendTimeout)
+    {
+    }
+
+    internal BrowserBridgeServer(int port, TimeSpan handshakeTimeout, TimeSpan sendTimeout)
     {
         _port = port;
+        _handshakeTimeout = handshakeTimeout;
+        _sendTimeout = sendTimeout;
     }
 
     public void Start()
@@ -97,7 +123,7 @@ public sealed class BrowserBridgeServer : IDisposable
             await stream.FlushAsync(ct).ConfigureAwait(false);
 
             ws = WebSocket.CreateFromStream(stream, isServer: true, subProtocol: null, keepAliveInterval: TimeSpan.FromSeconds(25));
-            _clients[clientId] = ws;
+            _clients[clientId] = new ClientEntry(ws, tcpClient);
             ClientCountChanged?.Invoke(_clients.Count);
 
             var buffer = new byte[4096];
@@ -125,15 +151,27 @@ public sealed class BrowserBridgeServer : IDisposable
         }
         finally
         {
-            if (_clients.TryRemove(clientId, out _))
-                ClientCountChanged?.Invoke(_clients.Count);
+            RemoveClient(clientId);
             ws?.Dispose();
             tcpClient.Dispose();
         }
     }
 
+    private void RemoveClient(Guid clientId)
+    {
+        if (_clients.TryRemove(clientId, out var entry))
+        {
+            ClientCountChanged?.Invoke(_clients.Count);
+            try { entry.Socket.Abort(); } catch { }
+            try { entry.TcpClient.Dispose(); } catch { }
+        }
+    }
+
     public async Task<bool> SendCommandAsync(string command, string? windowTitle = null)
     {
+        if (SendCommandOverrideForTest != null)
+            return await SendCommandOverrideForTest(command, windowTitle).ConfigureAwait(false);
+
         if (_clients.IsEmpty)
             return false;
 
@@ -143,23 +181,45 @@ public sealed class BrowserBridgeServer : IDisposable
             windowTitle = windowTitle ?? string.Empty
         });
 
-        bool anySent = false;
-        foreach (var kvp in _clients)
+        CancellationToken serverCt;
+        try
         {
-            if (kvp.Value.State == WebSocketState.Open)
-            {
-                try
-                {
-                    await SendRawAsync(kvp.Value, payload, CancellationToken.None).ConfigureAwait(false);
-                    anySent = true;
-                }
-                catch
-                {
-                    _clients.TryRemove(kvp.Key, out _);
-                }
-            }
+            serverCt = _cts?.Token ?? CancellationToken.None;
         }
-        return anySent;
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+
+        var snapshot = _clients.ToArray();
+        if (snapshot.Length == 0)
+            return false;
+
+        var tasks = snapshot.Select(kvp => SendToClientAsync(kvp.Key, kvp.Value, payload, serverCt));
+        bool[] results = await Task.WhenAll(tasks).ConfigureAwait(false);
+        return results.Any(sent => sent);
+    }
+
+    private async Task<bool> SendToClientAsync(Guid clientId, ClientEntry entry, string payload, CancellationToken serverCt)
+    {
+        if (entry.Socket.State != WebSocketState.Open)
+        {
+            RemoveClient(clientId);
+            return false;
+        }
+
+        try
+        {
+            using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
+            sendCts.CancelAfter(_sendTimeout);
+            await SendRawAsync(entry.Socket, payload, sendCts.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            RemoveClient(clientId);
+            return false;
+        }
     }
 
     private static Task SendRawAsync(WebSocket ws, string text, CancellationToken ct)
@@ -168,13 +228,16 @@ public sealed class BrowserBridgeServer : IDisposable
         return ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, endOfMessage: true, ct);
     }
 
-    private static async Task<string> ReadHttpHeaderAsync(NetworkStream stream, CancellationToken ct)
+    private async Task<string> ReadHttpHeaderAsync(NetworkStream stream, CancellationToken ct)
     {
+        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        readCts.CancelAfter(_handshakeTimeout);
+
         var buffer = new byte[4096];
         var sb = new StringBuilder();
         while (sb.Length < 16384)
         {
-            int read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false);
+            int read = await stream.ReadAsync(buffer, readCts.Token).ConfigureAwait(false);
             if (read == 0) break;
             sb.Append(Encoding.ASCII.GetString(buffer, 0, read));
             if (sb.ToString().Contains("\r\n\r\n", StringComparison.Ordinal))
@@ -236,7 +299,8 @@ public sealed class BrowserBridgeServer : IDisposable
         try { _listener?.Stop(); } catch { }
         foreach (var kvp in _clients)
         {
-            try { kvp.Value.Dispose(); } catch { }
+            try { kvp.Value.Socket.Dispose(); } catch { }
+            try { kvp.Value.TcpClient.Dispose(); } catch { }
         }
         _clients.Clear();
         _cts?.Dispose();
