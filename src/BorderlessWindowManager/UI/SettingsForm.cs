@@ -1,6 +1,7 @@
 using System.Drawing;
 using System.Windows.Forms;
 using BorderlessWindowManager.Config;
+using BorderlessWindowManager.Native;
 
 namespace BorderlessWindowManager.UI;
 
@@ -18,6 +19,9 @@ public sealed class SettingsForm : Form
     private readonly HotkeyBinding _hkSplit70;
     private readonly HotkeyBinding _hkEmergency;
 
+    private readonly Func<bool> _isWinKeyPressed;
+    private readonly Dictionary<TextBox, HotkeyBinding> _hotkeyBindings = new();
+
     private readonly TextBox _txtFullscreen;
     private readonly TextBox _txtRestore;
     private readonly TextBox _txtOffScreen;
@@ -26,7 +30,13 @@ public sealed class SettingsForm : Form
     private readonly TextBox _txtEmergency;
 
     public SettingsForm(AppSettings settings)
+        : this(settings, IsWinKeyPressed)
     {
+    }
+
+    internal SettingsForm(AppSettings settings, Func<bool> isWinKeyPressed)
+    {
+        _isWinKeyPressed = isWinKeyPressed;
         _settings = settings;
         _hkFullscreen = settings.ToggleWindowedFullscreen.Clone();
         _hkRestore = settings.RestoreSelectedWindow.Clone();
@@ -145,7 +155,7 @@ public sealed class SettingsForm : Form
         panel.Controls.Add(control, 1, row);
     }
 
-    private static TextBox CreateHotkeyBox(HotkeyBinding binding)
+    private TextBox CreateHotkeyBox(HotkeyBinding binding)
     {
         var tb = new TextBox
         {
@@ -153,6 +163,7 @@ public sealed class SettingsForm : Form
             Text = binding.ToString(),
             BackColor = SystemColors.Window
         };
+        _hotkeyBindings[tb] = binding;
 
         tb.KeyDown += (_, e) =>
         {
@@ -161,9 +172,7 @@ public sealed class SettingsForm : Form
 
             if (e.KeyCode == Keys.Escape)
             {
-                binding.Ctrl = binding.Alt = binding.Shift = binding.Win = false;
-                binding.Key = Keys.None;
-                tb.Text = binding.ToString();
+                ClearHotkeyBinding(tb, binding);
                 return;
             }
 
@@ -173,13 +182,35 @@ public sealed class SettingsForm : Form
             binding.Ctrl = e.Control;
             binding.Alt = e.Alt;
             binding.Shift = e.Shift;
-            binding.Win = false;
+            binding.Win = _isWinKeyPressed();
             binding.Key = e.KeyCode;
             tb.Text = binding.ToString();
         };
 
         return tb;
     }
+
+    protected override bool ProcessDialogKey(Keys keyData)
+    {
+        if (keyData == Keys.Escape && ActiveControl is TextBox tb && _hotkeyBindings.TryGetValue(tb, out var binding))
+        {
+            ClearHotkeyBinding(tb, binding);
+            return true;
+        }
+
+        return base.ProcessDialogKey(keyData);
+    }
+
+    private static void ClearHotkeyBinding(TextBox tb, HotkeyBinding binding)
+    {
+        binding.Ctrl = binding.Alt = binding.Shift = binding.Win = false;
+        binding.Key = Keys.None;
+        tb.Text = binding.ToString();
+    }
+
+    private static bool IsWinKeyPressed() =>
+        (Win32.GetAsyncKeyState((int)Keys.LWin) & 0x8000) != 0 ||
+        (Win32.GetAsyncKeyState((int)Keys.RWin) & 0x8000) != 0;
 
     private void ResetDefaults()
     {
