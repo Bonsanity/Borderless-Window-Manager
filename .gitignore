@@ -6,3 +6,4 @@ publish-standalone/
 *.user
 *.suo
 *.pdb
+extension/bridge-token.json

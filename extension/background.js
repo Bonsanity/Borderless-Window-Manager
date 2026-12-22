@@ -1,22 +1,74 @@
-const BRIDGE_URL = "ws://127.0.0.1:47832";
+const BRIDGE_BASE_URL = "ws://127.0.0.1:47832";
 let ws = null;
 let keepAliveTimer = null;
+let cachedToken = null;
+let isConnecting = false;
 
-function connectBridge() {
+function detectBrowser() {
+  const ua = navigator.userAgent || "";
+  if (ua.includes("Edg/")) return "msedge";
+  if (ua.includes("Brave")) return "brave";
+  if (ua.includes("Vivaldi")) return "vivaldi";
+  if (ua.includes("Chrome/")) return "chrome";
+  return "";
+}
+
+async function loadBridgeToken() {
+  if (cachedToken) return cachedToken;
+  try {
+    const resp = await fetch(chrome.runtime.getURL("bridge-token.json"));
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    if (data && typeof data.token === "string" && data.token.length > 0) {
+      cachedToken = data.token;
+      return cachedToken;
+    }
+  } catch {
+    // Token file not yet provisioned
+  }
+  return null;
+}
+
+async function syncTabs() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  try {
+    const windows = await chrome.windows.getAll({ populate: true, windowTypes: ["normal"] });
+    const tabs = [];
+    for (const win of windows) {
+      const activeTab = win.tabs?.find((t) => t.active);
+      if (win.id != null && activeTab?.title) {
+        tabs.push({ windowId: win.id, title: activeTab.title });
+      }
+    }
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ cmd: "register_tabs", browser: detectBrowser(), tabs }));
+    }
+  } catch (err) {
+    console.warn("BWM tab sync error:", err);
+  }
+}
+
+async function connectBridge() {
+  if (isConnecting) return;
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
     return;
   }
 
+  isConnecting = true;
   try {
-    ws = new WebSocket(BRIDGE_URL);
+    const token = await loadBridgeToken();
+    if (!token) return;
 
-    ws.onopen = () => {
+    ws = new WebSocket(`${BRIDGE_BASE_URL}/?token=${encodeURIComponent(token)}`);
+
+    ws.onopen = async () => {
       if (keepAliveTimer) clearInterval(keepAliveTimer);
       keepAliveTimer = setInterval(() => {
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ cmd: "ping" }));
         }
       }, 20000);
+      await syncTabs();
     };
 
     ws.onmessage = async (event) => {
@@ -28,7 +80,11 @@ function connectBridge() {
           msg.cmd === "enter_fullscreen" ||
           msg.cmd === "exit_fullscreen"
         ) {
-          await handleWindowCommand(msg.cmd, msg.windowTitle || "");
+          await handleWindowCommand(
+            msg.cmd,
+            msg.windowTitle || "",
+            typeof msg.targetWindowId === "number" ? msg.targetWindowId : null
+          );
         }
       } catch (err) {
         console.warn("BWM bridge message error:", err);
@@ -41,21 +97,29 @@ function connectBridge() {
         keepAliveTimer = null;
       }
       ws = null;
+      cachedToken = null;
     };
 
     ws.onerror = () => {
-      // Handled by onclose
+      cachedToken = null;
     };
   } catch {
     ws = null;
+  } finally {
+    isConnecting = false;
   }
 }
 
-async function findTargetTab(windowTitle) {
+async function findTargetTab(windowTitle, targetWindowId = null) {
   const windows = await chrome.windows.getAll({ populate: true, windowTypes: ["normal"] });
   if (!windows.length) return null;
 
-  // 1. Match by active tab title appearing in native OS window title
+  if (typeof targetWindowId === "number") {
+    const matchedWin = windows.find((w) => w.id === targetWindowId);
+    return matchedWin?.tabs?.find((t) => t.active) || null;
+  }
+
+  // Match by active tab title appearing in native OS window title
   if (windowTitle) {
     const lowerWin = windowTitle.toLowerCase();
     for (const win of windows) {
@@ -64,9 +128,10 @@ async function findTargetTab(windowTitle) {
         return activeTab;
       }
     }
+    return null;
   }
 
-  // 2. Fallback to focused browser window's active tab
+  // Fallback only when no window identifier was provided
   const focused = windows.find((w) => w.focused) || windows[0];
   return focused?.tabs?.find((t) => t.active) || null;
 }
@@ -88,8 +153,8 @@ async function sendCommandToTab(tabId, cmd) {
   }
 }
 
-async function handleWindowCommand(cmd, windowTitle) {
-  const tab = await findTargetTab(windowTitle);
+async function handleWindowCommand(cmd, windowTitle, targetWindowId = null) {
+  const tab = await findTargetTab(windowTitle, targetWindowId);
   if (!tab?.id) return;
   try {
     await sendCommandToTab(tab.id, cmd);
@@ -107,14 +172,39 @@ chrome.action.onClicked.addListener(async (tab) => {
   }
 });
 
+chrome.tabs.onActivated.addListener(() => {
+  void syncTabs();
+});
+chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+  if (tab?.active && (changeInfo.title || changeInfo.status === "complete")) {
+    void syncTabs();
+  }
+});
+chrome.tabs.onRemoved.addListener(() => {
+  void syncTabs();
+});
+chrome.windows.onCreated.addListener(() => {
+  void syncTabs();
+});
+chrome.windows.onRemoved.addListener(() => {
+  void syncTabs();
+});
+chrome.windows.onFocusChanged.addListener(() => {
+  void syncTabs();
+});
+
 chrome.alarms.create("bwm-reconnect", { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "bwm-reconnect") {
-    connectBridge();
+    void connectBridge();
   }
 });
 
-chrome.runtime.onStartup.addListener(connectBridge);
-chrome.runtime.onInstalled.addListener(connectBridge);
+chrome.runtime.onStartup.addListener(() => {
+  void connectBridge();
+});
+chrome.runtime.onInstalled.addListener(() => {
+  void connectBridge();
+});
 
-connectBridge();
+void connectBridge();

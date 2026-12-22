@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
@@ -10,8 +11,70 @@ namespace BorderlessWindowManager.Core;
 
 public sealed class BrowserBridgeServer : IDisposable
 {
+    public const int DefaultPort = 47832;
+    private const int MaxClients = 16;
+    private const int MaxTabsPerClient = 256;
+    private const int MaxIncomingMessageBytes = 64 * 1024;
+
+    private readonly record struct RegisteredTab(int WindowId, string Title);
+
+    private sealed class ClientEntry
+    {
+        private readonly object _tabsLock = new();
+        private string _browser = string.Empty;
+        private RegisteredTab[] _tabs = [];
+
+        public WebSocket Socket { get; }
+
+        public ClientEntry(WebSocket socket) => Socket = socket;
+
+        public void UpdateTabs(string browser, RegisteredTab[] tabs)
+        {
+            lock (_tabsLock)
+            {
+                _browser = browser;
+                _tabs = tabs;
+            }
+        }
+
+        public int? FindMatchingWindowId(string normalizedWindowTitle, string? browserHint)
+        {
+            string browser;
+            RegisteredTab[] tabs;
+            lock (_tabsLock)
+            {
+                browser = _browser;
+                tabs = _tabs;
+            }
+
+            if (browserHint != null &&
+                !string.IsNullOrEmpty(browser) &&
+                !browser.Equals(browserHint, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            int? bestWindowId = null;
+            int bestTitleLength = -1;
+            foreach (var tab in tabs)
+            {
+                if (!string.IsNullOrWhiteSpace(tab.Title) &&
+                    tab.Title.Length > bestTitleLength &&
+                    normalizedWindowTitle.Contains(tab.Title, StringComparison.OrdinalIgnoreCase))
+                {
+                    bestTitleLength = tab.Title.Length;
+                    bestWindowId = tab.WindowId;
+                }
+            }
+            return bestWindowId;
+        }
+    }
+
     private readonly int _port;
-    private readonly ConcurrentDictionary<Guid, WebSocket> _clients = new();
+    private readonly string _authToken;
+    private readonly bool _shouldProvisionToken;
+    private readonly ConcurrentDictionary<Guid, ClientEntry> _clients = new();
+    private readonly object _clientCapLock = new();
     private CancellationTokenSource? _cts;
     private TcpListener? _listener;
     private Task? _acceptLoopTask;
@@ -19,15 +82,33 @@ public sealed class BrowserBridgeServer : IDisposable
     public event Action<int>? ClientCountChanged;
     public int ConnectedClientCount => _clients.Count;
     public int Port => _port;
+    public string AuthToken => _authToken;
 
-    public BrowserBridgeServer(int port = 47832)
+    public BrowserBridgeServer(int port = DefaultPort, string? authToken = null)
     {
         _port = port;
+        if (!string.IsNullOrWhiteSpace(authToken))
+        {
+            _authToken = authToken.Trim();
+            _shouldProvisionToken = false;
+        }
+        else if (port == DefaultPort)
+        {
+            _authToken = LoadOrCreateUserToken();
+            _shouldProvisionToken = true;
+        }
+        else
+        {
+            _authToken = GenerateToken();
+            _shouldProvisionToken = false;
+        }
     }
 
     public void Start()
     {
         if (_cts != null) return;
+        if (_shouldProvisionToken)
+            ProvisionExtensionToken(_authToken);
         _cts = new CancellationTokenSource();
         _listener = new TcpListener(IPAddress.Loopback, _port);
         _listener.Start();
@@ -69,9 +150,13 @@ public sealed class BrowserBridgeServer : IDisposable
             string? origin = ExtractHeader(requestText, "Origin");
             if (!IsAllowedOrigin(origin))
             {
-                byte[] forbidden = Encoding.ASCII.GetBytes(
-                    "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 16\r\nConnection: close\r\n\r\nForbidden Origin");
-                await stream.WriteAsync(forbidden, ct).ConfigureAwait(false);
+                await WriteHttpResponseAsync(stream, "403 Forbidden", "Forbidden Origin", ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (!IsAuthorizedRequest(requestText))
+            {
+                await WriteHttpResponseAsync(stream, "401 Unauthorized", "Unauthorized", ct).ConfigureAwait(false);
                 return;
             }
 
@@ -79,9 +164,13 @@ public sealed class BrowserBridgeServer : IDisposable
             string? upgrade = ExtractHeader(requestText, "Upgrade");
             if (string.IsNullOrEmpty(secKey) || !string.Equals(upgrade, "websocket", StringComparison.OrdinalIgnoreCase))
             {
-                byte[] badReq = Encoding.ASCII.GetBytes(
-                    "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request");
-                await stream.WriteAsync(badReq, ct).ConfigureAwait(false);
+                await WriteHttpResponseAsync(stream, "400 Bad Request", "Bad Request", ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (_clients.Count >= MaxClients)
+            {
+                await WriteHttpResponseAsync(stream, "503 Service Unavailable", "Too many clients", ct).ConfigureAwait(false);
                 return;
             }
 
@@ -97,10 +186,32 @@ public sealed class BrowserBridgeServer : IDisposable
             await stream.FlushAsync(ct).ConfigureAwait(false);
 
             ws = WebSocket.CreateFromStream(stream, isServer: true, subProtocol: null, keepAliveInterval: TimeSpan.FromSeconds(25));
-            _clients[clientId] = ws;
+            var entry = new ClientEntry(ws);
+
+            bool accepted;
+            lock (_clientCapLock)
+            {
+                if (_clients.Count >= MaxClients)
+                {
+                    accepted = false;
+                }
+                else
+                {
+                    _clients[clientId] = entry;
+                    accepted = true;
+                }
+            }
+
+            if (!accepted)
+            {
+                await ws.CloseAsync(WebSocketCloseStatus.PolicyViolation, "Too many clients", CancellationToken.None).ConfigureAwait(false);
+                return;
+            }
+
             ClientCountChanged?.Invoke(_clients.Count);
 
             var buffer = new byte[4096];
+            using var msgStream = new MemoryStream();
             while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
             {
                 var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct).ConfigureAwait(false);
@@ -109,13 +220,22 @@ public sealed class BrowserBridgeServer : IDisposable
                     await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "Closing", CancellationToken.None).ConfigureAwait(false);
                     break;
                 }
+
                 if (result.MessageType == WebSocketMessageType.Text)
                 {
-                    string msg = Encoding.UTF8.GetString(buffer, 0, result.Count);
-                    if (msg.Contains("\"ping\"", StringComparison.Ordinal))
+                    if (msgStream.Length + result.Count > MaxIncomingMessageBytes)
                     {
-                        await SendRawAsync(ws, "{\"cmd\":\"pong\"}", ct).ConfigureAwait(false);
+                        await ws.CloseAsync(WebSocketCloseStatus.MessageTooBig, "Message too large", CancellationToken.None).ConfigureAwait(false);
+                        break;
                     }
+
+                    msgStream.Write(buffer, 0, result.Count);
+                    if (!result.EndOfMessage)
+                        continue;
+
+                    string msg = Encoding.UTF8.GetString(msgStream.GetBuffer(), 0, (int)msgStream.Length);
+                    msgStream.SetLength(0);
+                    await HandleIncomingMessageAsync(entry, msg, ct).ConfigureAwait(false);
                 }
             }
         }
@@ -132,34 +252,218 @@ public sealed class BrowserBridgeServer : IDisposable
         }
     }
 
+    private static async Task HandleIncomingMessageAsync(ClientEntry entry, string msg, CancellationToken ct)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(msg);
+            if (!doc.RootElement.TryGetProperty("cmd", out var cmdProp))
+                return;
+
+            string? cmd = cmdProp.GetString();
+            if (cmd == "ping")
+            {
+                await SendRawAsync(entry.Socket, "{\"cmd\":\"pong\"}", ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (cmd == "register_tabs")
+            {
+                string browser = doc.RootElement.TryGetProperty("browser", out var bProp) && bProp.ValueKind == JsonValueKind.String
+                    ? bProp.GetString() ?? string.Empty
+                    : string.Empty;
+
+                var list = new List<RegisteredTab>();
+                if (doc.RootElement.TryGetProperty("tabs", out var tabsProp) && tabsProp.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in tabsProp.EnumerateArray())
+                    {
+                        if (list.Count >= MaxTabsPerClient)
+                            break;
+
+                        if (item.TryGetProperty("windowId", out var widProp) &&
+                            widProp.TryGetInt32(out int windowId) &&
+                            item.TryGetProperty("title", out var titleProp) &&
+                            titleProp.ValueKind == JsonValueKind.String)
+                        {
+                            string title = (titleProp.GetString() ?? string.Empty).Replace("\u200B", string.Empty);
+                            if (!string.IsNullOrWhiteSpace(title))
+                                list.Add(new RegisteredTab(windowId, title));
+                        }
+                    }
+                }
+
+                entry.UpdateTabs(browser, list.ToArray());
+            }
+        }
+        catch (JsonException)
+        {
+            // Ignore malformed JSON payloads
+        }
+    }
+
     public async Task<bool> SendCommandAsync(string command, string? windowTitle = null)
     {
         if (_clients.IsEmpty)
             return false;
 
-        string payload = JsonSerializer.Serialize(new
-        {
-            cmd = command,
-            windowTitle = windowTitle ?? string.Empty
-        });
+        string normalizedTitle = (windowTitle ?? string.Empty).Replace("\u200B", string.Empty);
+        string? browserHint = DetectBrowserHint(normalizedTitle);
+        bool hasTitleFilter = !string.IsNullOrWhiteSpace(normalizedTitle);
 
         bool anySent = false;
         foreach (var kvp in _clients)
         {
-            if (kvp.Value.State == WebSocketState.Open)
+            if (kvp.Value.Socket.State != WebSocketState.Open)
+                continue;
+
+            string payload;
+            if (hasTitleFilter)
             {
-                try
+                int? matchedWindowId = kvp.Value.FindMatchingWindowId(normalizedTitle, browserHint);
+                if (!matchedWindowId.HasValue)
+                    continue;
+
+                payload = JsonSerializer.Serialize(new
                 {
-                    await SendRawAsync(kvp.Value, payload, CancellationToken.None).ConfigureAwait(false);
-                    anySent = true;
-                }
-                catch
-                {
-                    _clients.TryRemove(kvp.Key, out _);
-                }
+                    cmd = command,
+                    targetWindowId = matchedWindowId.Value
+                });
+            }
+            else
+            {
+                payload = JsonSerializer.Serialize(new { cmd = command });
+            }
+
+            try
+            {
+                await SendRawAsync(kvp.Value.Socket, payload, CancellationToken.None).ConfigureAwait(false);
+                anySent = true;
+            }
+            catch
+            {
+                if (_clients.TryRemove(kvp.Key, out _))
+                    ClientCountChanged?.Invoke(_clients.Count);
             }
         }
         return anySent;
+    }
+
+    private static string? DetectBrowserHint(string normalizedTitle)
+    {
+        if (normalizedTitle.EndsWith("Microsoft Edge", StringComparison.OrdinalIgnoreCase)) return "msedge";
+        if (normalizedTitle.EndsWith("Google Chrome", StringComparison.OrdinalIgnoreCase)) return "chrome";
+        if (normalizedTitle.EndsWith("Brave", StringComparison.OrdinalIgnoreCase)) return "brave";
+        if (normalizedTitle.EndsWith("Vivaldi", StringComparison.OrdinalIgnoreCase)) return "vivaldi";
+        return null;
+    }
+
+    private bool IsAuthorizedRequest(string requestText)
+    {
+        string? providedToken = ExtractTokenFromRequestLine(requestText) ?? ExtractHeader(requestText, "X-BWM-Token");
+        if (string.IsNullOrEmpty(providedToken))
+            return false;
+
+        byte[] expectedBytes = Encoding.UTF8.GetBytes(_authToken);
+        byte[] providedBytes = Encoding.UTF8.GetBytes(providedToken);
+        return expectedBytes.Length == providedBytes.Length &&
+               CryptographicOperations.FixedTimeEquals(expectedBytes, providedBytes);
+    }
+
+    private static string? ExtractTokenFromRequestLine(string rawHeaders)
+    {
+        int lineEnd = rawHeaders.IndexOf("\r\n", StringComparison.Ordinal);
+        string firstLine = lineEnd >= 0 ? rawHeaders[..lineEnd] : rawHeaders;
+        string[] parts = firstLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length < 2)
+            return null;
+
+        string target = parts[1];
+        int qIdx = target.IndexOf('?');
+        if (qIdx < 0 || qIdx + 1 >= target.Length)
+            return null;
+
+        foreach (string pair in target[(qIdx + 1)..].Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int eqIdx = pair.IndexOf('=');
+            if (eqIdx > 0 && pair[..eqIdx].Equals("token", StringComparison.OrdinalIgnoreCase))
+            {
+                try { return Uri.UnescapeDataString(pair[(eqIdx + 1)..]); }
+                catch { return null; }
+            }
+        }
+        return null;
+    }
+
+    private static Task WriteHttpResponseAsync(NetworkStream stream, string status, string body, CancellationToken ct)
+    {
+        byte[] bytes = Encoding.ASCII.GetBytes(
+            $"HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n{body}");
+        return stream.WriteAsync(bytes, ct).AsTask();
+    }
+
+    private static string GenerateToken() =>
+        Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+
+    private static string LoadOrCreateUserToken()
+    {
+        try
+        {
+            string dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "BorderlessWindowManager");
+            string tokenPath = Path.Combine(dir, "bridge.token");
+            if (File.Exists(tokenPath))
+            {
+                string existing = File.ReadAllText(tokenPath).Trim();
+                if (existing.Length >= 32)
+                    return existing;
+            }
+
+            Directory.CreateDirectory(dir);
+            string created = GenerateToken();
+            File.WriteAllText(tokenPath, created);
+            return created;
+        }
+        catch
+        {
+            return GenerateToken();
+        }
+    }
+
+    private static void ProvisionExtensionToken(string token)
+    {
+        try
+        {
+            string? extDir = ResolveExtensionFolderPath();
+            if (extDir != null)
+            {
+                string json = JsonSerializer.Serialize(new { token });
+                File.WriteAllText(Path.Combine(extDir, "bridge-token.json"), json);
+            }
+        }
+        catch
+        {
+            // Ignore write errors in read-only installation folders
+        }
+    }
+
+    private static string? ResolveExtensionFolderPath()
+    {
+        string baseDir = AppContext.BaseDirectory;
+        string besideExe = Path.Combine(baseDir, "extension");
+        if (Directory.Exists(besideExe))
+            return besideExe;
+
+        DirectoryInfo? dir = new(baseDir);
+        for (int i = 0; i < 6 && dir != null; i++)
+        {
+            string candidate = Path.Combine(dir.FullName, "extension");
+            if (Directory.Exists(candidate))
+                return candidate;
+            dir = dir.Parent;
+        }
+        return null;
     }
 
     private static Task SendRawAsync(WebSocket ws, string text, CancellationToken ct)
@@ -236,7 +540,7 @@ public sealed class BrowserBridgeServer : IDisposable
         try { _listener?.Stop(); } catch { }
         foreach (var kvp in _clients)
         {
-            try { kvp.Value.Dispose(); } catch { }
+            try { kvp.Value.Socket.Dispose(); } catch { }
         }
         _clients.Clear();
         _cts?.Dispose();

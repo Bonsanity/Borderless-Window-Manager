@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Net.WebSockets;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Windows.Forms;
 using BorderlessWindowManager.Config;
 using BorderlessWindowManager.Core;
@@ -14,20 +16,38 @@ internal static class Program
     private static int _failed;
 
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
 
+        bool unitOnly = args.Contains("--unit") || args.Contains("--no-edge");
+        string? filter = null;
+        int filterIdx = Array.IndexOf(args, "--filter");
+        if (filterIdx >= 0 && filterIdx + 1 < args.Length)
+            filter = args[filterIdx + 1];
+
         Console.WriteLine("=== Borderless Window Manager Integration & Unit Test Suite ===\n");
 
-        RunTest("Split math: 50/50 and 70/30 horizontal + negative-X monitor", TestSplitMath);
-        RunTest("Settings persistence & hotkey binding formatting", TestSettingsAndHotkeys);
-        RunTest("BrowserBridgeServer WebSocket handshake & command delivery", () => TestWebSocketBridgeAsync().GetAwaiter().GetResult());
-        RunTest("Win32 off-screen negative X/Y, borderless, split (50/50 & 70/30), focus switch, and restore-on-exit", TestRealWinFormsAndEdgeScenarios);
-        RunTest("MV3 Companion Extension end-to-end with Edge & BrowserBridgeServer", () => TestExtensionEndToEndAsync().GetAwaiter().GetResult());
+        RunTestIfMatch("Split math: 50/50 and 70/30 horizontal + negative-X monitor", TestSplitMath, filter);
+        RunTestIfMatch("Settings persistence & hotkey binding formatting", TestSettingsAndHotkeys, filter);
+        RunTestIfMatch("BrowserBridgeServer WebSocket handshake & command delivery", () => TestWebSocketBridgeAsync().GetAwaiter().GetResult(), filter);
+        RunTestIfMatch("Bridge auth token, spoofed Origin rejection, no title leak & manifest permissions (Issue #3)", () => TestBridgeSecurityAndManifestAsync().GetAwaiter().GetResult(), filter);
+
+        if (!unitOnly)
+        {
+            RunTestIfMatch("Win32 off-screen negative X/Y, borderless, split (50/50 & 70/30), focus switch, and restore-on-exit", TestRealWinFormsAndEdgeScenarios, filter);
+            RunTestIfMatch("MV3 Companion Extension end-to-end with Edge & BrowserBridgeServer", () => TestExtensionEndToEndAsync().GetAwaiter().GetResult(), filter);
+        }
 
         Console.WriteLine($"\nSummary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
+    }
+
+    private static void RunTestIfMatch(string name, Action test, string? filter)
+    {
+        if (!string.IsNullOrEmpty(filter) && !name.Contains(filter, StringComparison.OrdinalIgnoreCase))
+            return;
+        RunTest(name, test);
     }
 
     private static void RunTest(string name, Action test)
@@ -99,22 +119,32 @@ internal static class Program
             Assert(rejected, "Bridge accepted connection without Origin header");
         }
 
-        // 2. Malicious web Origin must be rejected
+        // 2. Malicious web Origin must be rejected even with a valid token
         using (var evilClient = new ClientWebSocket())
         {
             evilClient.Options.SetRequestHeader("Origin", "https://evil.example");
             bool rejected = false;
-            try { await evilClient.ConnectAsync(new Uri($"ws://127.0.0.1:{port}"), CancellationToken.None); }
+            try { await evilClient.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/?token={Uri.EscapeDataString(server.AuthToken)}"), CancellationToken.None); }
             catch (WebSocketException) { rejected = true; }
             Assert(rejected, "Bridge accepted connection from web Origin https://evil.example");
         }
 
+        // 3. Valid extension Origin without auth token must be rejected
+        using (var unauthClient = new ClientWebSocket())
+        {
+            unauthClient.Options.SetRequestHeader("Origin", "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+            bool rejected = false;
+            try { await unauthClient.ConnectAsync(new Uri($"ws://127.0.0.1:{port}"), CancellationToken.None); }
+            catch (WebSocketException) { rejected = true; }
+            Assert(rejected, "Bridge accepted connection without auth token");
+        }
+
         Assert(server.ConnectedClientCount == 0, "Rejected clients should not be tracked");
 
-        // 3. Valid extension Origin must be accepted
+        // 4. Valid extension Origin + valid AuthToken must be accepted and receive scoped targetWindowId without leaking OS windowTitle
         using var client = new ClientWebSocket();
         client.Options.SetRequestHeader("Origin", "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-        await client.ConnectAsync(new Uri($"ws://127.0.0.1:{port}"), CancellationToken.None);
+        await client.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/?token={Uri.EscapeDataString(server.AuthToken)}"), CancellationToken.None);
 
         // Wait briefly for server dictionary registration
         for (int i = 0; i < 20 && server.ConnectedClientCount == 0; i++)
@@ -122,15 +152,154 @@ internal static class Program
 
         Assert(server.ConnectedClientCount == 1, $"Expected 1 connected client, got {server.ConnectedClientCount}");
 
+        string regMsg = JsonSerializer.Serialize(new
+        {
+            cmd = "register_tabs",
+            browser = "msedge",
+            tabs = new[] { new { windowId = 42, title = "YouTube" } }
+        });
+        await client.SendAsync(Encoding.UTF8.GetBytes(regMsg), WebSocketMessageType.Text, true, CancellationToken.None);
+        await Task.Delay(50);
+
         bool sent = await server.SendCommandAsync("enter_fullscreen", "YouTube - Microsoft Edge");
         Assert(sent, "SendCommandAsync returned false");
 
         var buffer = new byte[1024];
         var res = await client.ReceiveAsync(new ArraySegment<byte>(buffer), CancellationToken.None);
         string received = Encoding.UTF8.GetString(buffer, 0, res.Count);
-        Assert(received.Contains("enter_fullscreen") && received.Contains("YouTube"), $"Unexpected WS payload: {received}");
+        Assert(received.Contains("enter_fullscreen", StringComparison.Ordinal) &&
+               received.Contains("42", StringComparison.Ordinal) &&
+               !received.Contains("Microsoft Edge", StringComparison.Ordinal) &&
+               !received.Contains("windowTitle", StringComparison.Ordinal),
+            $"Unexpected WS payload: {received}");
 
         await client.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", CancellationToken.None);
+    }
+
+    private static async Task TestBridgeSecurityAndManifestAsync()
+    {
+        // 1. Production manifest.json must not request broad http://127.0.0.1/* host_permissions
+        string manifestPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "extension", "manifest.json"));
+        Assert(File.Exists(manifestPath), $"Missing manifest.json at {manifestPath}");
+        string manifestText = File.ReadAllText(manifestPath);
+        Assert(!manifestText.Contains("http://127.0.0.1/*", StringComparison.Ordinal),
+            "extension/manifest.json must not request broad http://127.0.0.1/* host_permissions");
+
+        const int port = 48103;
+        using var bridge = new BrowserBridgeServer(port);
+        bridge.Start();
+
+        // 2. Spoofed Origin client without auth token or with wrong token must be rejected
+        foreach (string suffix in new[] { "", "/?token=wrong-token-value" })
+        {
+            using var spoofedClient = new ClientWebSocket();
+            spoofedClient.Options.SetRequestHeader("Origin", "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+            bool rejected = false;
+            try
+            {
+                await spoofedClient.ConnectAsync(new Uri($"ws://127.0.0.1:{port}{suffix}"), CancellationToken.None);
+            }
+            catch (WebSocketException)
+            {
+                rejected = true;
+            }
+            Assert(rejected, $"Bridge accepted unauthenticated/wrong-token client ({suffix})");
+        }
+        Assert(bridge.ConnectedClientCount == 0, $"Expected 0 clients after rejected attempts, got {bridge.ConnectedClientCount}");
+
+        // 3. No cross-browser or unrelated OS window title leakage
+        using var edgeClient = new ClientWebSocket();
+        edgeClient.Options.SetRequestHeader("Origin", "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        await edgeClient.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/?token={Uri.EscapeDataString(bridge.AuthToken)}"), CancellationToken.None);
+
+        using var chromeClient = new ClientWebSocket();
+        chromeClient.Options.SetRequestHeader("Origin", "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        await chromeClient.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/?token={Uri.EscapeDataString(bridge.AuthToken)}"), CancellationToken.None);
+
+        for (int i = 0; i < 40 && bridge.ConnectedClientCount < 2; i++)
+            await Task.Delay(25);
+        Assert(bridge.ConnectedClientCount == 2, $"Expected 2 connected clients, got {bridge.ConnectedClientCount}");
+
+        string edgeReg = JsonSerializer.Serialize(new
+        {
+            cmd = "register_tabs",
+            browser = "msedge",
+            tabs = new[] { new { windowId = 10, title = "Video One - YouTube" } }
+        });
+        string chromeReg = JsonSerializer.Serialize(new
+        {
+            cmd = "register_tabs",
+            browser = "chrome",
+            tabs = new[] { new { windowId = 20, title = "Confidential Tax Return 2026" } }
+        });
+        await edgeClient.SendAsync(Encoding.UTF8.GetBytes(edgeReg), WebSocketMessageType.Text, true, CancellationToken.None);
+        await chromeClient.SendAsync(Encoding.UTF8.GetBytes(chromeReg), WebSocketMessageType.Text, true, CancellationToken.None);
+        await Task.Delay(50);
+
+        bool sentTax = await bridge.SendCommandAsync("enter_fullscreen", "Confidential Tax Return 2026 - Google Chrome");
+        Assert(sentTax, "Expected Chrome-targeted command to deliver to matching Chrome client");
+
+        var chromeBuf = new byte[1024];
+        var chromeRecv = await chromeClient.ReceiveAsync(chromeBuf, CancellationToken.None);
+        string chromePayload = Encoding.UTF8.GetString(chromeBuf, 0, chromeRecv.Count);
+        Assert(chromePayload.Contains("enter_fullscreen", StringComparison.Ordinal) &&
+               chromePayload.Contains("20", StringComparison.Ordinal) &&
+               !chromePayload.Contains("Confidential Tax Return", StringComparison.Ordinal),
+            $"Chrome payload leaked title or missed targetWindowId: {chromePayload}");
+
+        // Edge client must NOT have received anything from Chrome's window command
+        var edgeBuf = new byte[1024];
+        var edgeReadTask = edgeClient.ReceiveAsync(edgeBuf, CancellationToken.None);
+        var edgeRace = await Task.WhenAny(edgeReadTask, Task.Delay(150));
+        Assert(edgeRace != edgeReadTask, "Edge client unexpectedly received Chrome-targeted command!");
+
+        // Unmatched non-browser window must not broadcast to any client
+        bool sentNotepad = await bridge.SendCommandAsync("enter_fullscreen", "Secret Notes.txt - Notepad");
+        Assert(!sentNotepad, "SendCommandAsync should return false for unmatched non-browser window");
+
+        await edgeClient.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", CancellationToken.None);
+        await chromeClient.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", CancellationToken.None);
+        for (int i = 0; i < 40 && bridge.ConnectedClientCount > 0; i++)
+            await Task.Delay(25);
+
+        // 4. Connection cap enforcement (MaxClients = 16)
+        var capClients = new List<ClientWebSocket>();
+        try
+        {
+            for (int i = 0; i < 16; i++)
+            {
+                var c = new ClientWebSocket();
+                c.Options.SetRequestHeader("Origin", "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+                await c.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/?token={Uri.EscapeDataString(bridge.AuthToken)}"), CancellationToken.None);
+                capClients.Add(c);
+            }
+            for (int i = 0; i < 40 && bridge.ConnectedClientCount < 16; i++)
+                await Task.Delay(25);
+            Assert(bridge.ConnectedClientCount == 16, $"Expected 16 connected clients, got {bridge.ConnectedClientCount}");
+
+            using var extraClient = new ClientWebSocket();
+            extraClient.Options.SetRequestHeader("Origin", "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+            bool capRejected = false;
+            try
+            {
+                await extraClient.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/?token={Uri.EscapeDataString(bridge.AuthToken)}"), CancellationToken.None);
+                if (extraClient.State == WebSocketState.Open)
+                {
+                    var res = await extraClient.ReceiveAsync(new byte[64], CancellationToken.None);
+                    capRejected = res.MessageType == WebSocketMessageType.Close;
+                }
+            }
+            catch (WebSocketException)
+            {
+                capRejected = true;
+            }
+            Assert(capRejected, "Bridge accepted a 17th client beyond MaxClients=16");
+        }
+        finally
+        {
+            foreach (var c in capClients)
+                c.Dispose();
+        }
     }
 
     private static void TestRealWinFormsAndEdgeScenarios()
@@ -389,11 +558,26 @@ internal static class Program
         Directory.CreateDirectory(tempExtDir);
         foreach (string file in Directory.GetFiles(srcExtDir))
         {
+            string fileName = Path.GetFileName(file);
+            if (fileName.Equals("bridge-token.json", StringComparison.OrdinalIgnoreCase))
+                continue;
+
             string content = File.ReadAllText(file);
-            if (Path.GetFileName(file) == "background.js")
+            if (fileName == "background.js")
+            {
                 content = content.Replace("47832", testBridgePort.ToString(), StringComparison.Ordinal);
-            File.WriteAllText(Path.Combine(tempExtDir, Path.GetFileName(file)), content);
+            }
+            else if (fileName == "manifest.json")
+            {
+                var manifestNode = JsonNode.Parse(content)!.AsObject();
+                var perms = manifestNode["host_permissions"]!.AsArray();
+                if (!perms.Any(p => p?.GetValue<string>() == "http://127.0.0.1/*"))
+                    perms.Add("http://127.0.0.1/*");
+                content = manifestNode.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+            }
+            File.WriteAllText(Path.Combine(tempExtDir, fileName), content);
         }
+        File.WriteAllText(Path.Combine(tempExtDir, "bridge-token.json"), JsonSerializer.Serialize(new { token = bridge.AuthToken }));
 
         Process? edgeProc = null;
         IntPtr edgeHwnd = IntPtr.Zero;
