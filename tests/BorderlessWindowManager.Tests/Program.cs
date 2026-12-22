@@ -14,17 +14,27 @@ internal static class Program
     private static int _failed;
 
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+        string? filter = args.Length >= 2 && args[0] == "--filter" ? args[1] : null;
 
         Console.WriteLine("=== Borderless Window Manager Integration & Unit Test Suite ===\n");
 
-        RunTest("Split math: 50/50 and 70/30 horizontal + negative-X monitor", TestSplitMath);
-        RunTest("Settings persistence & hotkey binding formatting", TestSettingsAndHotkeys);
-        RunTest("BrowserBridgeServer WebSocket handshake & command delivery", () => TestWebSocketBridgeAsync().GetAwaiter().GetResult());
-        RunTest("Win32 off-screen negative X/Y, borderless, split (50/50 & 70/30), focus switch, and restore-on-exit", TestRealWinFormsAndEdgeScenarios);
-        RunTest("MV3 Companion Extension end-to-end with Edge & BrowserBridgeServer", () => TestExtensionEndToEndAsync().GetAwaiter().GetResult());
+        void MaybeRun(string name, Action test)
+        {
+            if (filter != null && !name.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                return;
+            RunTest(name, test);
+        }
+
+        MaybeRun("Split math: 50/50 and 70/30 horizontal + negative-X monitor", TestSplitMath);
+        MaybeRun("Settings persistence & hotkey binding formatting", TestSettingsAndHotkeys);
+        MaybeRun("BrowserBridgeServer WebSocket handshake & command delivery", () => TestWebSocketBridgeAsync().GetAwaiter().GetResult());
+        MaybeRun("CanManageWindow rejects minimized (IsIconic) windows even at high-DPI size", TestCanManageWindowRejectsIconic);
+        MaybeRun("EnableBorderless handles Win32/UIPI failure without phantom snapshot or false success", () => TestEnableBorderlessHandlesUipiFailureAsync().GetAwaiter().GetResult());
+        MaybeRun("Win32 off-screen negative X/Y, borderless, split (50/50 & 70/30), focus switch, and restore-on-exit", TestRealWinFormsAndEdgeScenarios);
+        MaybeRun("MV3 Companion Extension end-to-end with Edge & BrowserBridgeServer", () => TestExtensionEndToEndAsync().GetAwaiter().GetResult());
 
         Console.WriteLine($"\nSummary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -440,6 +450,135 @@ internal static class Program
             try { if (edgeProc != null && !edgeProc.HasExited) edgeProc.Kill(); } catch { }
             await Task.Delay(300);
             try { Directory.Delete(tempProfile, true); } catch { }
+        }
+    }
+
+    private sealed class FakeWindowOps : IWindowOps
+    {
+        public bool Iconic { get; set; }
+        public Win32.RECT Rect { get; set; } = Win32.RECT.FromXYWH(100, 100, 800, 600);
+        public long Style { get; set; } = Win32.WS_CAPTION | Win32.WS_THICKFRAME | Win32.WS_SYSMENU;
+        public long ExStyle { get; set; } = Win32.WS_EX_WINDOWEDGE;
+        public bool FailSetWindowLongPtr { get; set; }
+        public int SetWindowLongPtrError { get; set; } = Win32.ERROR_ACCESS_DENIED;
+        public bool FailSetWindowPos { get; set; }
+        public int SetWindowPosError { get; set; } = Win32.ERROR_ACCESS_DENIED;
+        public List<(int Index, long Value)> StyleWrites { get; } = new();
+
+        public bool IsWindow(IntPtr hwnd) => hwnd != IntPtr.Zero;
+        public bool IsWindowVisible(IntPtr hwnd) => true;
+        public bool IsIconic(IntPtr hwnd) => Iconic;
+        public bool IsZoomed(IntPtr hwnd) => false;
+        public bool IsWindowCloaked(IntPtr hwnd) => false;
+        public uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid) { pid = 999999; return 1; }
+        public long GetWindowLongPtr(IntPtr hwnd, int nIndex) => nIndex == Win32.GWL_STYLE ? Style : ExStyle;
+
+        public bool TrySetWindowLongPtr(IntPtr hwnd, int nIndex, long value, out int win32Error)
+        {
+            if (FailSetWindowLongPtr)
+            {
+                win32Error = SetWindowLongPtrError;
+                return false;
+            }
+            StyleWrites.Add((nIndex, value));
+            if (nIndex == Win32.GWL_STYLE) Style = value;
+            else if (nIndex == Win32.GWL_EXSTYLE) ExStyle = value;
+            win32Error = 0;
+            return true;
+        }
+
+        public string GetWindowClassName(IntPtr hwnd) => "Notepad";
+        public string GetWindowTitle(IntPtr hwnd) => "Elevated Window";
+        public bool GetWindowRect(IntPtr hwnd, out Win32.RECT rect) { rect = Rect; return true; }
+        public Win32.RECT GetDwmFrameBounds(IntPtr hwnd) => Rect;
+        public bool GetWindowPlacement(IntPtr hwnd, ref Win32.WINDOWPLACEMENT placement) => true;
+        public uint GetDpiForWindow(IntPtr hwnd) => 192;
+        public bool ShowWindow(IntPtr hwnd, int nCmdShow) => true;
+
+        public bool SetWindowPos(IntPtr hwnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags, out int win32Error)
+        {
+            if (FailSetWindowPos)
+            {
+                win32Error = SetWindowPosError;
+                return false;
+            }
+            win32Error = 0;
+            return true;
+        }
+
+        public int SetWindowRgn(IntPtr hwnd, IntPtr hRgn, bool redraw) => 1;
+        public string GetProcessName(uint pid) => "notepad";
+    }
+
+    private static void TestCanManageWindowRejectsIconic()
+    {
+        var ops = new FakeWindowOps
+        {
+            Iconic = true,
+            Rect = Win32.RECT.FromXYWH(-32000, -32000, 200, 60)
+        };
+        IntPtr fakeHwnd = new(0x123456);
+        Assert(!WindowManagerService.CanManageWindow(fakeHwnd, ops),
+            "CanManageWindow must reject minimized (IsIconic) windows even when high-DPI rect >= 50x50");
+    }
+
+    private static async Task TestEnableBorderlessHandlesUipiFailureAsync()
+    {
+        IntPtr fakeHwnd = new(0x123457);
+
+        // Case 1: UIPI rejects SetWindowLongPtr and SetWindowPos with ERROR_ACCESS_DENIED (5)
+        {
+            var ops = new FakeWindowOps
+            {
+                FailSetWindowLongPtr = true,
+                FailSetWindowPos = true
+            };
+            using var wm = new WindowManagerService(ops) { OffScreenMovementEnabled = false };
+            using var bridge = new BrowserBridgeServer(48113);
+            var split = new SplitScreenService(wm);
+            using var coord = new WindowCoordinator(wm, bridge, split);
+
+            bool stateChanged = false;
+            string? statusMsg = null;
+            string? notifyMsg = null;
+            wm.WindowStateChanged += (_, _) => stateChanged = true;
+            wm.StatusMessage += msg => statusMsg = msg;
+            coord.NotifyUser += msg => notifyMsg = msg;
+
+            await coord.ToggleWindowedFullscreenAsync(fakeHwnd);
+
+            Assert(!wm.IsWindowTracked(fakeHwnd), "UIPI failure left a phantom snapshot in WindowManagerService");
+            Assert(!wm.IsWindowModified(fakeHwnd), "UIPI failure marked window as modified");
+            Assert(!stateChanged, "WindowStateChanged fired despite UIPI failure");
+            Assert(!string.IsNullOrEmpty(statusMsg) && statusMsg.Contains("elevated", StringComparison.OrdinalIgnoreCase),
+                $"Expected UIPI status message, got '{statusMsg}'");
+            Assert(!string.IsNullOrEmpty(notifyMsg) &&
+                   notifyMsg.Contains("elevated", StringComparison.OrdinalIgnoreCase) &&
+                   !notifyMsg.Contains("enabled", StringComparison.OrdinalIgnoreCase),
+                $"Expected UIPI failure user notification (not false success), got '{notifyMsg}'");
+        }
+
+        // Case 2: SetWindowLongPtr succeeds, SetWindowPos fails -> rolls back style and removes snapshot
+        {
+            long origStyle = Win32.WS_CAPTION | Win32.WS_THICKFRAME | Win32.WS_SYSMENU;
+            long origEx = Win32.WS_EX_WINDOWEDGE;
+            var ops = new FakeWindowOps
+            {
+                Style = origStyle,
+                ExStyle = origEx,
+                FailSetWindowLongPtr = false,
+                FailSetWindowPos = true
+            };
+            using var wm = new WindowManagerService(ops) { OffScreenMovementEnabled = false };
+            bool stateChanged = false;
+            wm.WindowStateChanged += (_, _) => stateChanged = true;
+
+            bool ok = wm.EnableBorderless(fakeHwnd, WindowModificationMode.Borderless);
+            Assert(!ok, "EnableBorderless should return false when SetWindowPos fails");
+            Assert(!wm.IsWindowTracked(fakeHwnd), "SetWindowPos failure left a phantom snapshot");
+            Assert(!stateChanged, "WindowStateChanged fired despite SetWindowPos failure");
+            Assert(ops.Style == origStyle && ops.ExStyle == origEx,
+                $"Expected style rollback on SetWindowPos failure, got Style=0x{ops.Style:X} ExStyle=0x{ops.ExStyle:X}");
         }
     }
 }

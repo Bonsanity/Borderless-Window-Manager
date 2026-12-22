@@ -87,7 +87,7 @@ public sealed class WindowCoordinator : IDisposable
         bool ok = _windowManager.EnableBorderless(hwnd, WindowModificationMode.WindowedFullscreen);
         if (!ok)
         {
-            NotifyUser?.Invoke("Unable to modify the selected window.");
+            NotifyUser?.Invoke(_windowManager.LastError ?? "Unable to modify the selected window.");
             return;
         }
 
@@ -134,7 +134,7 @@ public sealed class WindowCoordinator : IDisposable
         if (_windowManager.EnableBorderless(hwnd, WindowModificationMode.Borderless))
             NotifyUser?.Invoke($"Borderless mode enabled for \"{Truncate(title)}\".");
         else
-            NotifyUser?.Invoke("Unable to make the selected window borderless.");
+            NotifyUser?.Invoke(_windowManager.LastError ?? "Unable to make the selected window borderless.");
     }
 
     public async Task RestoreSelectedWindowAsync(IntPtr? explicitHwnd = null)

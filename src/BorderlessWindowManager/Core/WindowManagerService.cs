@@ -5,6 +5,73 @@ using BorderlessWindowManager.Native;
 
 namespace BorderlessWindowManager.Core;
 
+internal interface IWindowOps
+{
+    bool IsWindow(IntPtr hwnd);
+    bool IsWindowVisible(IntPtr hwnd);
+    bool IsIconic(IntPtr hwnd);
+    bool IsZoomed(IntPtr hwnd);
+    bool IsWindowCloaked(IntPtr hwnd);
+    uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    long GetWindowLongPtr(IntPtr hwnd, int nIndex);
+    bool TrySetWindowLongPtr(IntPtr hwnd, int nIndex, long value, out int win32Error);
+    string GetWindowClassName(IntPtr hwnd);
+    string GetWindowTitle(IntPtr hwnd);
+    bool GetWindowRect(IntPtr hwnd, out Win32.RECT rect);
+    Win32.RECT GetDwmFrameBounds(IntPtr hwnd);
+    bool GetWindowPlacement(IntPtr hwnd, ref Win32.WINDOWPLACEMENT placement);
+    uint GetDpiForWindow(IntPtr hwnd);
+    bool ShowWindow(IntPtr hwnd, int nCmdShow);
+    bool SetWindowPos(IntPtr hwnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags, out int win32Error);
+    int SetWindowRgn(IntPtr hwnd, IntPtr hRgn, bool redraw);
+    string GetProcessName(uint pid);
+}
+
+internal sealed class RealWindowOps : IWindowOps
+{
+    public static readonly RealWindowOps Instance = new();
+
+    public bool IsWindow(IntPtr hwnd) => Win32.IsWindow(hwnd);
+    public bool IsWindowVisible(IntPtr hwnd) => Win32.IsWindowVisible(hwnd);
+    public bool IsIconic(IntPtr hwnd) => Win32.IsIconic(hwnd);
+    public bool IsZoomed(IntPtr hwnd) => Win32.IsZoomed(hwnd);
+    public bool IsWindowCloaked(IntPtr hwnd) => Win32.IsWindowCloaked(hwnd);
+    public uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid) => Win32.GetWindowThreadProcessId(hwnd, out pid);
+    public long GetWindowLongPtr(IntPtr hwnd, int nIndex) => Win32.GetWindowLongPtr(hwnd, nIndex).ToInt64();
+
+    public bool TrySetWindowLongPtr(IntPtr hwnd, int nIndex, long value, out int win32Error)
+    {
+        Marshal.SetLastPInvokeError(0);
+        IntPtr prev = Win32.SetWindowLongPtr(hwnd, nIndex, new IntPtr(value));
+        win32Error = Marshal.GetLastPInvokeError();
+        return prev != IntPtr.Zero || win32Error == 0;
+    }
+
+    public string GetWindowClassName(IntPtr hwnd) => Win32.GetWindowClassName(hwnd);
+    public string GetWindowTitle(IntPtr hwnd) => Win32.GetWindowTitle(hwnd);
+    public bool GetWindowRect(IntPtr hwnd, out Win32.RECT rect) => Win32.GetWindowRect(hwnd, out rect);
+    public Win32.RECT GetDwmFrameBounds(IntPtr hwnd) => Win32.GetDwmFrameBounds(hwnd);
+    public bool GetWindowPlacement(IntPtr hwnd, ref Win32.WINDOWPLACEMENT placement) => Win32.GetWindowPlacement(hwnd, ref placement);
+    public uint GetDpiForWindow(IntPtr hwnd) => Win32.GetDpiForWindow(hwnd);
+    public bool ShowWindow(IntPtr hwnd, int nCmdShow) => Win32.ShowWindow(hwnd, nCmdShow);
+
+    public bool SetWindowPos(IntPtr hwnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags, out int win32Error)
+    {
+        Marshal.SetLastPInvokeError(0);
+        bool ok = Win32.SetWindowPos(hwnd, hWndInsertAfter, x, y, cx, cy, flags);
+        win32Error = ok ? 0 : Marshal.GetLastPInvokeError();
+        return ok;
+    }
+
+    public int SetWindowRgn(IntPtr hwnd, IntPtr hRgn, bool redraw) => Win32.SetWindowRgn(hwnd, hRgn, redraw);
+
+    public string GetProcessName(uint pid)
+    {
+        try { return Process.GetProcessById((int)pid).ProcessName; }
+        catch { return string.Empty; }
+    }
+}
+
 public sealed class WindowManagerService : IDisposable
 {
     private readonly ConcurrentDictionary<IntPtr, WindowStateSnapshot> _snapshots = new();
@@ -12,6 +79,7 @@ public sealed class WindowManagerService : IDisposable
     private readonly Win32.WinEventDelegate _winEventDelegate;
     private readonly Win32.LowLevelMouseProc _mouseHookDelegate;
     private readonly SynchronizationContext? _uiContext;
+    private readonly IWindowOps _windowOps;
 
     private IntPtr _locationHook;
     private IntPtr _destroyHook;
@@ -43,6 +111,7 @@ public sealed class WindowManagerService : IDisposable
 
     public event Action<IntPtr, string>? WindowStateChanged;
     public event Action<string>? StatusMessage;
+    public string? LastError { get; private set; }
 
     public bool OffScreenMovementEnabled
     {
@@ -59,8 +128,13 @@ public sealed class WindowManagerService : IDisposable
 
     public IReadOnlyCollection<WindowStateSnapshot> ManagedWindows => _snapshots.Values.ToArray();
 
-    public WindowManagerService()
+    public WindowManagerService() : this(RealWindowOps.Instance)
     {
+    }
+
+    internal WindowManagerService(IWindowOps windowOps)
+    {
+        _windowOps = windowOps;
         _uiContext = SynchronizationContext.Current;
         _winEventDelegate = OnWinEvent;
         _mouseHookDelegate = OnLowLevelMouse;
@@ -345,28 +419,33 @@ public sealed class WindowManagerService : IDisposable
             or "Windows.UI.Core.CoreWindow" or "NotifyIconOverflowWindow" or "TopLevelWindowForOverflowXamlIsland");
     }
 
-    public static bool CanManageWindow(IntPtr hwnd)
+    public static bool CanManageWindow(IntPtr hwnd) => CanManageWindow(hwnd, RealWindowOps.Instance);
+
+    internal static bool CanManageWindow(IntPtr hwnd, IWindowOps windowOps)
     {
-        if (hwnd == IntPtr.Zero || !Win32.IsWindow(hwnd) || !Win32.IsWindowVisible(hwnd))
+        if (hwnd == IntPtr.Zero || !windowOps.IsWindow(hwnd) || !windowOps.IsWindowVisible(hwnd))
             return false;
 
-        if (Win32.IsWindowCloaked(hwnd))
+        if (windowOps.IsIconic(hwnd))
             return false;
 
-        Win32.GetWindowThreadProcessId(hwnd, out uint pid);
+        if (windowOps.IsWindowCloaked(hwnd))
+            return false;
+
+        windowOps.GetWindowThreadProcessId(hwnd, out uint pid);
         if (pid == 0 || pid == Environment.ProcessId)
             return false;
 
-        long style = Win32.GetWindowLongPtr(hwnd, Win32.GWL_STYLE).ToInt64();
+        long style = windowOps.GetWindowLongPtr(hwnd, Win32.GWL_STYLE);
         if ((style & Win32.WS_CHILD) != 0)
             return false;
 
-        string cls = Win32.GetWindowClassName(hwnd);
+        string cls = windowOps.GetWindowClassName(hwnd);
         if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd"
             or "Windows.UI.Core.CoreWindow" or "NotifyIconOverflowWindow" or "TopLevelWindowForOverflowXamlIsland")
             return false;
 
-        if (!Win32.GetWindowRect(hwnd, out var rect) || rect.Width < 50 || rect.Height < 50)
+        if (!windowOps.GetWindowRect(hwnd, out var rect) || rect.Width < 50 || rect.Height < 50)
             return false;
 
         return true;
@@ -403,7 +482,7 @@ public sealed class WindowManagerService : IDisposable
             }
             else
             {
-                list.Add(CreateTransientInfo(hwnd, title));
+                list.Add(CreateTransientInfo(hwnd, _windowOps, title));
             }
             return true;
         }, IntPtr.Zero);
@@ -411,27 +490,26 @@ public sealed class WindowManagerService : IDisposable
         return list;
     }
 
-    private static WindowStateSnapshot CreateTransientInfo(IntPtr hwnd, string? title = null)
+    private static WindowStateSnapshot CreateTransientInfo(IntPtr hwnd, IWindowOps windowOps, string? title = null)
     {
-        Win32.GetWindowRect(hwnd, out var rect);
-        var dwmBounds = Win32.GetDwmFrameBounds(hwnd);
+        windowOps.GetWindowRect(hwnd, out var rect);
+        var dwmBounds = windowOps.GetDwmFrameBounds(hwnd);
         var placement = new Win32.WINDOWPLACEMENT { length = Marshal.SizeOf<Win32.WINDOWPLACEMENT>() };
-        Win32.GetWindowPlacement(hwnd, ref placement);
-        long style = Win32.GetWindowLongPtr(hwnd, Win32.GWL_STYLE).ToInt64();
-        long exStyle = Win32.GetWindowLongPtr(hwnd, Win32.GWL_EXSTYLE).ToInt64();
-        bool maximized = Win32.IsZoomed(hwnd);
-        uint dpi = Win32.GetDpiForWindow(hwnd);
+        windowOps.GetWindowPlacement(hwnd, ref placement);
+        long style = windowOps.GetWindowLongPtr(hwnd, Win32.GWL_STYLE);
+        long exStyle = windowOps.GetWindowLongPtr(hwnd, Win32.GWL_EXSTYLE);
+        bool maximized = windowOps.IsZoomed(hwnd);
+        uint dpi = windowOps.GetDpiForWindow(hwnd);
 
-        Win32.GetWindowThreadProcessId(hwnd, out uint pid);
-        string procName = string.Empty;
-        try { procName = Process.GetProcessById((int)pid).ProcessName; } catch { }
+        windowOps.GetWindowThreadProcessId(hwnd, out uint pid);
+        string procName = windowOps.GetProcessName(pid);
 
         return new WindowStateSnapshot
         {
             Hwnd = hwnd,
-            Title = title ?? Win32.GetWindowTitle(hwnd),
+            Title = title ?? windowOps.GetWindowTitle(hwnd),
             ProcessName = procName,
-            ClassName = Win32.GetWindowClassName(hwnd),
+            ClassName = windowOps.GetWindowClassName(hwnd),
             OriginalRect = rect,
             OriginalDwmBounds = dwmBounds,
             OriginalPlacement = placement,
@@ -445,10 +523,10 @@ public sealed class WindowManagerService : IDisposable
 
     public WindowStateSnapshot? CaptureSnapshotIfNeeded(IntPtr hwnd)
     {
-        if (!CanManageWindow(hwnd))
+        if (!CanManageWindow(hwnd, _windowOps))
             return null;
 
-        var snapshot = _snapshots.GetOrAdd(hwnd, h => CreateTransientInfo(h));
+        var snapshot = _snapshots.GetOrAdd(hwnd, h => CreateTransientInfo(h, _windowOps));
         UpdateMouseHookState();
         return snapshot;
     }
@@ -529,34 +607,46 @@ public sealed class WindowManagerService : IDisposable
 
     public bool EnableBorderless(IntPtr hwnd, WindowModificationMode targetMode = WindowModificationMode.Borderless, Win32.RECT? desiredVisibleRect = null)
     {
-        if (!CanManageWindow(hwnd))
-            return false;
-
-        var snapshot = CaptureSnapshotIfNeeded(hwnd);
-        if (snapshot == null)
-            return false;
-
-        if (Win32.IsZoomed(hwnd))
+        LastError = null;
+        if (!CanManageWindow(hwnd, _windowOps))
         {
-            Win32.ShowWindow(hwnd, Win32.SW_RESTORE);
+            LastError = "Unable to modify the selected window.";
+            return false;
+        }
+
+        bool wasTracked = _snapshots.TryGetValue(hwnd, out var existingSnapshot);
+        var snapshot = existingSnapshot ?? CreateTransientInfo(hwnd, _windowOps);
+
+        if (_windowOps.IsZoomed(hwnd))
+        {
+            _windowOps.ShowWindow(hwnd, Win32.SW_RESTORE);
             Thread.Sleep(50);
         }
 
         // Determine desired visible bounds before modifying styles
-        Win32.RECT targetVisible = desiredVisibleRect ?? Win32.GetDwmFrameBounds(hwnd);
+        Win32.RECT targetVisible = desiredVisibleRect ?? _windowOps.GetDwmFrameBounds(hwnd);
 
         // Measure browser viewport insets BEFORE stripping styles if not already cropped
-        if (snapshot.IsBrowserWindow && !snapshot.UsesRegionCrop)
+        int cropLeft = snapshot.CropLeft;
+        int cropTop = snapshot.CropTop;
+        int cropRight = snapshot.CropRight;
+        int cropBottom = snapshot.CropBottom;
+        bool usesRegionCrop = snapshot.UsesRegionCrop;
+
+        if (snapshot.IsBrowserWindow && !usesRegionCrop)
         {
             if (TryGetChromiumViewportInsets(hwnd, out int cL, out int cT, out int cR, out int cB, out _))
             {
-                snapshot.CropLeft = cL;
-                snapshot.CropTop = cT;
-                snapshot.CropRight = cR;
-                snapshot.CropBottom = cB;
-                snapshot.UsesRegionCrop = cT > 0 || cL > 0 || cR > 0 || cB > 0;
+                cropLeft = cL;
+                cropTop = cT;
+                cropRight = cR;
+                cropBottom = cB;
+                usesRegionCrop = cT > 0 || cL > 0 || cR > 0 || cB > 0;
             }
         }
+
+        long prevStyle = _windowOps.GetWindowLongPtr(hwnd, Win32.GWL_STYLE);
+        long prevExStyle = _windowOps.GetWindowLongPtr(hwnd, Win32.GWL_EXSTYLE);
 
         // Strip caption/frame styles
         long newStyle = snapshot.OriginalStyle & ~(Win32.WS_CAPTION | Win32.WS_MINIMIZEBOX | Win32.WS_MAXIMIZEBOX | Win32.WS_SYSMENU);
@@ -564,21 +654,32 @@ public sealed class WindowManagerService : IDisposable
         {
             newStyle &= ~Win32.WS_THICKFRAME;
         }
-        Win32.SetWindowLongPtr(hwnd, Win32.GWL_STYLE, new IntPtr(newStyle));
+        if (!_windowOps.TrySetWindowLongPtr(hwnd, Win32.GWL_STYLE, newStyle, out int styleErr))
+        {
+            FailModify(styleErr, "Unable to modify the selected window.");
+            return false;
+        }
 
+        bool exModified = false;
         if (!snapshot.IsBrowserWindow)
         {
             long newEx = snapshot.OriginalExStyle & ~(Win32.WS_EX_DLGMODALFRAME | Win32.WS_EX_WINDOWEDGE | Win32.WS_EX_CLIENTEDGE | Win32.WS_EX_STATICEDGE);
-            Win32.SetWindowLongPtr(hwnd, Win32.GWL_EXSTYLE, new IntPtr(newEx));
+            if (!_windowOps.TrySetWindowLongPtr(hwnd, Win32.GWL_EXSTYLE, newEx, out int exErr))
+            {
+                _windowOps.TrySetWindowLongPtr(hwnd, Win32.GWL_STYLE, prevStyle, out _);
+                FailModify(exErr, "Unable to modify the selected window.");
+                return false;
+            }
+            exModified = true;
         }
 
         int winX, winY, winW, winH;
-        if (snapshot.UsesRegionCrop)
+        if (usesRegionCrop)
         {
-            winX = targetVisible.Left - snapshot.CropLeft;
-            winY = targetVisible.Top - snapshot.CropTop;
-            winW = targetVisible.Width + snapshot.CropLeft + snapshot.CropRight;
-            winH = targetVisible.Height + snapshot.CropTop + snapshot.CropBottom;
+            winX = targetVisible.Left - cropLeft;
+            winY = targetVisible.Top - cropTop;
+            winW = targetVisible.Width + cropLeft + cropRight;
+            winH = targetVisible.Height + cropTop + cropBottom;
         }
         else
         {
@@ -588,21 +689,47 @@ public sealed class WindowManagerService : IDisposable
             winH = targetVisible.Height;
         }
 
-        Win32.SetWindowPos(hwnd, IntPtr.Zero, winX, winY, winW, winH,
-            Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE | Win32.SWP_FRAMECHANGED | Win32.SWP_NOSENDCHANGING);
+        if (!_windowOps.SetWindowPos(hwnd, IntPtr.Zero, winX, winY, winW, winH,
+                Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE | Win32.SWP_FRAMECHANGED | Win32.SWP_NOSENDCHANGING,
+                out int posErr))
+        {
+            _windowOps.TrySetWindowLongPtr(hwnd, Win32.GWL_STYLE, prevStyle, out _);
+            if (exModified)
+                _windowOps.TrySetWindowLongPtr(hwnd, Win32.GWL_EXSTYLE, prevExStyle, out _);
+            FailModify(posErr, "Unable to resize or reposition the selected window.");
+            return false;
+        }
+
+        snapshot.CropLeft = cropLeft;
+        snapshot.CropTop = cropTop;
+        snapshot.CropRight = cropRight;
+        snapshot.CropBottom = cropBottom;
+        snapshot.UsesRegionCrop = usesRegionCrop;
+
+        if (!wasTracked)
+            _snapshots.TryAdd(hwnd, snapshot);
 
         if (snapshot.UsesRegionCrop)
         {
-            Win32.GetWindowRect(hwnd, out var actualRect);
+            _windowOps.GetWindowRect(hwnd, out var actualRect);
             _lastRegionSizes[hwnd] = (actualRect.Width, actualRect.Height);
             ApplyRegionCrop(hwnd, snapshot, actualRect.Width, actualRect.Height);
         }
 
         snapshot.Mode = targetMode;
-        snapshot.Title = Win32.GetWindowTitle(hwnd);
+        snapshot.Title = _windowOps.GetWindowTitle(hwnd);
         UpdateMouseHookState();
         WindowStateChanged?.Invoke(hwnd, targetMode.ToString());
         return true;
+    }
+
+    private void FailModify(int win32Error, string fallbackMessage)
+    {
+        string message = win32Error == Win32.ERROR_ACCESS_DENIED
+            ? "Cannot modify elevated window (blocked by Windows UIPI; run as administrator)."
+            : fallbackMessage;
+        LastError = message;
+        StatusMessage?.Invoke(message);
     }
 
     private static void ApplyRegionCrop(IntPtr hwnd, WindowStateSnapshot snapshot, int windowWidth, int windowHeight)
