@@ -4,6 +4,7 @@ using System.IO;
 using System.Windows.Forms;
 using BorderlessWindowManager.Config;
 using BorderlessWindowManager.Core;
+using Microsoft.Win32;
 
 namespace BorderlessWindowManager.UI;
 
@@ -19,10 +20,18 @@ public sealed class TrayApplicationContext : ApplicationContext
     private readonly Icon _trayIcon;
     private readonly ToolStripMenuItem _mnuOffScreen;
     private readonly ToolStripMenuItem _mnuStatus;
+    private bool _disposed;
+
+    internal WindowManagerService WindowManager => _windowManager;
 
     public TrayApplicationContext()
+        : this(AppSettings.Load())
     {
-        _settings = AppSettings.Load();
+    }
+
+    internal TrayApplicationContext(AppSettings settings)
+    {
+        _settings = settings;
         _windowManager = new WindowManagerService
         {
             OffScreenMovementEnabled = _settings.OffScreenMovementDefault
@@ -59,6 +68,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         _windowManager.WindowStateChanged += (_, _) => UpdateStatusText();
         _bridge.ClientCountChanged += _ => MarshalUi(UpdateStatusText);
         _hotkeyManager.HotkeyPressed += async action => await HandleHotkeyAsync(action);
+        SystemEvents.SessionEnding += OnSessionEnding;
 
         var failures = _hotkeyManager.ApplySettings(_settings);
         UpdateStatusText();
@@ -208,6 +218,8 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     private void UpdateStatusText()
     {
+        if (_disposed)
+            return;
         int modified = _windowManager.ManagedWindows.Count;
         int bridgeCount = _bridge.ConnectedClientCount;
         string bridgeLabel = bridgeCount > 0 ? $"Connected ({bridgeCount})" : "Standby";
@@ -219,6 +231,8 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     private void ShowBalloon(string text, ToolTipIcon icon)
     {
+        if (_disposed)
+            return;
         if (!_settings.ShowNotifications && icon == ToolTipIcon.Info)
             return;
         _notifyIcon.ShowBalloonTip(2500, "Borderless Window Manager", text, icon);
@@ -226,6 +240,8 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     private void MarshalUi(Action action)
     {
+        if (_disposed)
+            return;
         var menu = _notifyIcon.ContextMenuStrip;
         if (menu != null && menu.InvokeRequired && !menu.IsDisposed)
         {
@@ -277,15 +293,43 @@ public sealed class TrayApplicationContext : ApplicationContext
         return (Icon)Icon.FromHandle(hIcon).Clone();
     }
 
-    protected override void ExitThreadCore()
+    internal void OnSessionEnding(object? sender, SessionEndingEventArgs e)
     {
+        if (_disposed)
+            return;
+
+        _windowManager.RestoreAllWindows();
+    }
+
+    private void CleanupResources()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+
+        SystemEvents.SessionEnding -= OnSessionEnding;
         _notifyIcon.Visible = false;
         _hotkeyManager.Dispose();
         _coordinator.Dispose();
         _windowManager.Dispose();
         _bridge.Dispose();
+        _notifyIcon.ContextMenuStrip?.Dispose();
         _notifyIcon.Dispose();
         _trayIcon.Dispose();
+    }
+
+    protected override void ExitThreadCore()
+    {
+        CleanupResources();
         base.ExitThreadCore();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            CleanupResources();
+        }
+        base.Dispose(disposing);
     }
 }
