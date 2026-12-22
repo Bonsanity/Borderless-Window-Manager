@@ -19,6 +19,8 @@ public sealed class WindowManagerService : IDisposable
     private bool _offScreenMovementEnabled = true;
     private bool _disposed;
 
+    internal bool AllowOwnProcessForTest { get; set; }
+
     // Alt-drag hook & off-hook background worker state
     private enum DragMode { None, Move, Resize }
     private DragMode _dragMode = DragMode.None;
@@ -345,7 +347,13 @@ public sealed class WindowManagerService : IDisposable
             or "Windows.UI.Core.CoreWindow" or "NotifyIconOverflowWindow" or "TopLevelWindowForOverflowXamlIsland");
     }
 
-    public static bool CanManageWindow(IntPtr hwnd)
+    public static bool CanManageWindow(IntPtr hwnd) =>
+        CanManageWindow(hwnd, allowOwnProcess: false);
+
+    private bool CanManageTargetWindow(IntPtr hwnd) =>
+        CanManageWindow(hwnd, AllowOwnProcessForTest);
+
+    internal static bool CanManageWindow(IntPtr hwnd, bool allowOwnProcess)
     {
         if (hwnd == IntPtr.Zero || !Win32.IsWindow(hwnd) || !Win32.IsWindowVisible(hwnd))
             return false;
@@ -354,7 +362,7 @@ public sealed class WindowManagerService : IDisposable
             return false;
 
         Win32.GetWindowThreadProcessId(hwnd, out uint pid);
-        if (pid == 0 || pid == Environment.ProcessId)
+        if (pid == 0 || (!allowOwnProcess && pid == Environment.ProcessId))
             return false;
 
         long style = Win32.GetWindowLongPtr(hwnd, Win32.GWL_STYLE).ToInt64();
@@ -445,7 +453,7 @@ public sealed class WindowManagerService : IDisposable
 
     public WindowStateSnapshot? CaptureSnapshotIfNeeded(IntPtr hwnd)
     {
-        if (!CanManageWindow(hwnd))
+        if (!CanManageTargetWindow(hwnd))
             return null;
 
         var snapshot = _snapshots.GetOrAdd(hwnd, h => CreateTransientInfo(h));
@@ -529,7 +537,7 @@ public sealed class WindowManagerService : IDisposable
 
     public bool EnableBorderless(IntPtr hwnd, WindowModificationMode targetMode = WindowModificationMode.Borderless, Win32.RECT? desiredVisibleRect = null)
     {
-        if (!CanManageWindow(hwnd))
+        if (!CanManageTargetWindow(hwnd))
             return false;
 
         var snapshot = CaptureSnapshotIfNeeded(hwnd);
@@ -624,7 +632,7 @@ public sealed class WindowManagerService : IDisposable
 
     public bool MoveAndResizeVisibleBounds(IntPtr hwnd, Win32.RECT targetVisibleRect, bool allowOffScreen = true)
     {
-        if (!CanManageWindow(hwnd))
+        if (!CanManageTargetWindow(hwnd))
             return false;
 
         var snapshot = CaptureSnapshotIfNeeded(hwnd);
@@ -675,7 +683,7 @@ public sealed class WindowManagerService : IDisposable
 
     public bool MoveAndResizeRaw(IntPtr hwnd, int x, int y, int width, int height)
     {
-        if (!CanManageWindow(hwnd))
+        if (!CanManageTargetWindow(hwnd))
             return false;
 
         CaptureSnapshotIfNeeded(hwnd);
@@ -730,9 +738,12 @@ public sealed class WindowManagerService : IDisposable
     public int RestoreAllWindows()
     {
         int restoredCount = 0;
-        foreach (var hwnd in _snapshots.Keys.ToArray())
+        foreach (var snapshot in _snapshots.Values.ToArray())
         {
-            if (RestoreWindow(hwnd))
+            if (snapshot.Mode == WindowModificationMode.None)
+                continue;
+
+            if (RestoreWindow(snapshot.Hwnd))
                 restoredCount++;
         }
         return restoredCount;

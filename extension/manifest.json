@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Borderless Window Manager Companion",
   "version": "1.0.0",
-  "description": "Enables true video-only windowed fullscreen on YouTube and HTML5 videos inside any split or resizable browser window.",
+  "description": "Enables video-only windowed fullscreen on YouTube via desktop hotkeys, and on other HTML5 video pages via the extension toolbar icon.",
   "permissions": [
     "activeTab",
     "tabs",
