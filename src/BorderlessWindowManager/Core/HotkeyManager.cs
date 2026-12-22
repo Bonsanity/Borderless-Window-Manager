@@ -39,9 +39,9 @@ public sealed class HotkeyManager : NativeWindow, IDisposable
         return failures;
     }
 
-    private void TryRegister(HotkeyAction action, HotkeyBinding binding, string label, List<string> failures)
+    private void TryRegister(HotkeyAction action, HotkeyBinding? binding, string label, List<string> failures)
     {
-        if (binding.Key == Keys.None)
+        if (binding == null || binding.Key == Keys.None)
             return;
 
         int id = (int)action;

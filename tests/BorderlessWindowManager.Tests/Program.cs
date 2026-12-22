@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net.WebSockets;
 using System.Text;
+using System.Text.Json;
 using System.Windows.Forms;
 using BorderlessWindowManager.Config;
 using BorderlessWindowManager.Core;
@@ -14,20 +15,38 @@ internal static class Program
     private static int _failed;
 
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
 
+        bool unitOnly = args.Contains("--unit") || args.Contains("--no-edge");
+        string? filter = null;
+        int filterIdx = Array.IndexOf(args, "--filter");
+        if (filterIdx >= 0 && filterIdx + 1 < args.Length)
+            filter = args[filterIdx + 1];
+
         Console.WriteLine("=== Borderless Window Manager Integration & Unit Test Suite ===\n");
 
-        RunTest("Split math: 50/50 and 70/30 horizontal + negative-X monitor", TestSplitMath);
-        RunTest("Settings persistence & hotkey binding formatting", TestSettingsAndHotkeys);
-        RunTest("BrowserBridgeServer WebSocket handshake & command delivery", () => TestWebSocketBridgeAsync().GetAwaiter().GetResult());
-        RunTest("Win32 off-screen negative X/Y, borderless, split (50/50 & 70/30), focus switch, and restore-on-exit", TestRealWinFormsAndEdgeScenarios);
-        RunTest("MV3 Companion Extension end-to-end with Edge & BrowserBridgeServer", () => TestExtensionEndToEndAsync().GetAwaiter().GetResult());
+        RunTestIfMatch("Split math: 50/50 and 70/30 horizontal + negative-X monitor", TestSplitMath, filter);
+        RunTestIfMatch("Settings persistence & hotkey binding formatting", TestSettingsAndHotkeys, filter);
+        RunTestIfMatch("AppSettings null hotkey resilience & BridgePort validation (Issue #15)", TestAppSettingsResilience, filter);
+        RunTestIfMatch("BrowserBridgeServer WebSocket handshake & command delivery", () => TestWebSocketBridgeAsync().GetAwaiter().GetResult(), filter);
+
+        if (!unitOnly)
+        {
+            RunTestIfMatch("Win32 off-screen negative X/Y, borderless, split (50/50 & 70/30), focus switch, and restore-on-exit", TestRealWinFormsAndEdgeScenarios, filter);
+            RunTestIfMatch("MV3 Companion Extension end-to-end with Edge & BrowserBridgeServer", () => TestExtensionEndToEndAsync().GetAwaiter().GetResult(), filter);
+        }
 
         Console.WriteLine($"\nSummary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
+    }
+
+    private static void RunTestIfMatch(string name, Action test, string? filter)
+    {
+        if (!string.IsNullOrEmpty(filter) && !name.Contains(filter, StringComparison.OrdinalIgnoreCase))
+            return;
+        RunTest(name, test);
     }
 
     private static void RunTest(string name, Action test)
@@ -82,6 +101,65 @@ internal static class Program
         var failures = hkMgr.ApplySettings(settings);
         Assert(failures.Count <= 6, "Unexpected failure count");
         hkMgr.UnregisterAll();
+    }
+
+    private static void TestAppSettingsResilience()
+    {
+        string nullHotkeysJson = """
+            {
+              "ToggleWindowedFullscreen": null,
+              "RestoreSelectedWindow": null,
+              "ToggleOffScreenMovement": null,
+              "SplitFiftyFifty": null,
+              "EmergencyRestoreAll": null,
+              "SplitSeventyThirty": null,
+              "BridgePort": 99999,
+              "CustomSplitRatio": 5.0
+            }
+            """;
+
+        var settings = JsonSerializer.Deserialize<AppSettings>(nullHotkeysJson)!;
+        Assert(settings.ToggleWindowedFullscreen != null, "ToggleWindowedFullscreen should not be null");
+        Assert(settings.RestoreSelectedWindow != null, "RestoreSelectedWindow should not be null");
+        Assert(settings.BridgePort is >= 1 and <= 65535, $"Invalid BridgePort was not normalized: {settings.BridgePort}");
+        Assert(settings.CustomSplitRatio is >= 0.20 and <= 0.80, $"CustomSplitRatio out of range: {settings.CustomSplitRatio}");
+
+        var zeroPort = JsonSerializer.Deserialize<AppSettings>("""{ "BridgePort": 0 }""")!;
+        Assert(zeroPort.BridgePort is >= 1 and <= 65535, $"BridgePort 0 was not normalized: {zeroPort.BridgePort}");
+
+        using var hkMgr = new HotkeyManager();
+        var failures = hkMgr.ApplySettings(settings);
+        Assert(failures.Count <= 6, "Unexpected failure count");
+        hkMgr.UnregisterAll();
+
+        // File LoadFrom / SaveTo resilience using isolated temp directory (never touching %LOCALAPPDATA%)
+        string tempDir = Path.Combine(Path.GetTempPath(), "bwm_settings_test_" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string settingsFile = Path.Combine(tempDir, "settings.json");
+            File.WriteAllText(settingsFile, nullHotkeysJson);
+            var loaded = AppSettings.LoadFrom(settingsFile);
+            Assert(loaded.ToggleWindowedFullscreen != null && loaded.BridgePort == AppSettings.DefaultBridgePort,
+                "LoadFrom did not normalize null hotkey or invalid BridgePort");
+
+            loaded.CustomSplitRatio = 0.65;
+            Assert(loaded.SaveTo(settingsFile), "SaveTo valid temp file returned false");
+            var reloaded = AppSettings.LoadFrom(settingsFile);
+            Assert(Math.Abs(reloaded.CustomSplitRatio - 0.65) < 0.001, $"SaveTo/LoadFrom round-trip failed: {reloaded.CustomSplitRatio}");
+
+            // Unwritable target (existing directory path) must return false without throwing
+            Assert(!loaded.SaveTo(tempDir), "SaveTo directory path should return false gracefully");
+
+            // Corrupted JSON falls back cleanly to defaults
+            File.WriteAllText(settingsFile, "{ not valid json");
+            var fallback = AppSettings.LoadFrom(settingsFile);
+            Assert(fallback.BridgePort == AppSettings.DefaultBridgePort, "Corrupt JSON did not fall back to default BridgePort");
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
     }
 
     private static async Task TestWebSocketBridgeAsync()

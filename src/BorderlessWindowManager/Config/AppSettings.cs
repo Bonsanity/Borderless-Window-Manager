@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.IO;
+using System.Security;
 using System.Text.Json;
 using System.Windows.Forms;
 using BorderlessWindowManager.Native;
@@ -47,48 +49,137 @@ public sealed class HotkeyBinding
 
 public sealed class AppSettings
 {
+    public const int DefaultBridgePort = 47832;
+    private const double DefaultSplitRatio = 0.70;
+
+    private int _bridgePort = DefaultBridgePort;
+    private double _customSplitRatio = DefaultSplitRatio;
+    private HotkeyBinding _toggleWindowedFullscreen = DefaultBinding(Keys.F);
+    private HotkeyBinding _restoreSelectedWindow = DefaultBinding(Keys.R);
+    private HotkeyBinding _toggleOffScreenMovement = DefaultBinding(Keys.M);
+    private HotkeyBinding _splitFiftyFifty = DefaultBinding(Keys.S);
+    private HotkeyBinding _emergencyRestoreAll = DefaultBinding(Keys.E);
+    private HotkeyBinding _splitSeventyThirty = DefaultBinding(Keys.D7);
+
     public bool OffScreenMovementDefault { get; set; } = true;
     public bool ShowNotifications { get; set; } = true;
-    public int BridgePort { get; set; } = 47832;
-    public double CustomSplitRatio { get; set; } = 0.70;
 
-    public HotkeyBinding ToggleWindowedFullscreen { get; set; } = new() { Ctrl = true, Alt = true, Key = Keys.F };
-    public HotkeyBinding RestoreSelectedWindow { get; set; } = new() { Ctrl = true, Alt = true, Key = Keys.R };
-    public HotkeyBinding ToggleOffScreenMovement { get; set; } = new() { Ctrl = true, Alt = true, Key = Keys.M };
-    public HotkeyBinding SplitFiftyFifty { get; set; } = new() { Ctrl = true, Alt = true, Key = Keys.S };
-    public HotkeyBinding EmergencyRestoreAll { get; set; } = new() { Ctrl = true, Alt = true, Key = Keys.E };
-    public HotkeyBinding SplitSeventyThirty { get; set; } = new() { Ctrl = true, Alt = true, Key = Keys.D7 };
+    /// <summary>
+    /// Loopback WebSocket port for the companion browser extension (valid range 1-65535, default 47832).
+    /// Note: the companion extension connects to 47832 by default unless its configuration is updated to match.
+    /// </summary>
+    public int BridgePort
+    {
+        get => _bridgePort;
+        set => _bridgePort = value is >= 1 and <= 65535 ? value : DefaultBridgePort;
+    }
+
+    public double CustomSplitRatio
+    {
+        get => _customSplitRatio;
+        set => _customSplitRatio = double.IsNaN(value) || double.IsInfinity(value)
+            ? DefaultSplitRatio
+            : Math.Clamp(value, 0.20, 0.80);
+    }
+
+    public HotkeyBinding ToggleWindowedFullscreen
+    {
+        get => _toggleWindowedFullscreen;
+        set => _toggleWindowedFullscreen = value ?? DefaultBinding(Keys.F);
+    }
+
+    public HotkeyBinding RestoreSelectedWindow
+    {
+        get => _restoreSelectedWindow;
+        set => _restoreSelectedWindow = value ?? DefaultBinding(Keys.R);
+    }
+
+    public HotkeyBinding ToggleOffScreenMovement
+    {
+        get => _toggleOffScreenMovement;
+        set => _toggleOffScreenMovement = value ?? DefaultBinding(Keys.M);
+    }
+
+    public HotkeyBinding SplitFiftyFifty
+    {
+        get => _splitFiftyFifty;
+        set => _splitFiftyFifty = value ?? DefaultBinding(Keys.S);
+    }
+
+    public HotkeyBinding EmergencyRestoreAll
+    {
+        get => _emergencyRestoreAll;
+        set => _emergencyRestoreAll = value ?? DefaultBinding(Keys.E);
+    }
+
+    public HotkeyBinding SplitSeventyThirty
+    {
+        get => _splitSeventyThirty;
+        set => _splitSeventyThirty = value ?? DefaultBinding(Keys.D7);
+    }
+
+    private static HotkeyBinding DefaultBinding(Keys key) => new() { Ctrl = true, Alt = true, Key = key };
+
+    private void Normalize()
+    {
+        BridgePort = _bridgePort;
+        CustomSplitRatio = _customSplitRatio;
+        ToggleWindowedFullscreen = _toggleWindowedFullscreen;
+        RestoreSelectedWindow = _restoreSelectedWindow;
+        ToggleOffScreenMovement = _toggleOffScreenMovement;
+        SplitFiftyFifty = _splitFiftyFifty;
+        EmergencyRestoreAll = _emergencyRestoreAll;
+        SplitSeventyThirty = _splitSeventyThirty;
+    }
 
     private static string SettingsPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "BorderlessWindowManager",
         "settings.json");
 
-    public static AppSettings Load()
+    public static AppSettings Load() => LoadFrom(SettingsPath);
+
+    internal static AppSettings LoadFrom(string path)
     {
         try
         {
-            if (File.Exists(SettingsPath))
+            if (File.Exists(path))
             {
-                string json = File.ReadAllText(SettingsPath);
+                string json = File.ReadAllText(path);
                 var loaded = JsonSerializer.Deserialize<AppSettings>(json);
-                if (loaded != null) return loaded;
+                if (loaded != null)
+                {
+                    loaded.Normalize();
+                    return loaded;
+                }
             }
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException or SecurityException)
         {
-            // Fallback to defaults if config file is corrupted
+            Debug.WriteLine($"Failed to load settings from '{path}': {ex.Message}");
         }
         return new AppSettings();
     }
 
-    public void Save()
-    {
-        string? dir = Path.GetDirectoryName(SettingsPath);
-        if (!string.IsNullOrEmpty(dir))
-            Directory.CreateDirectory(dir);
+    public bool Save() => SaveTo(SettingsPath);
 
-        string json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
-        File.WriteAllText(SettingsPath, json);
+    internal bool SaveTo(string path)
+    {
+        try
+        {
+            Normalize();
+            string? dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+
+            string json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
+            File.WriteAllText(path, json);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException or SecurityException)
+        {
+            Debug.WriteLine($"Failed to save settings to '{path}': {ex.Message}");
+            return false;
+        }
     }
 }
