@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net.WebSockets;
+using System.Reflection;
 using System.Text;
 using System.Windows.Forms;
 using BorderlessWindowManager.Config;
@@ -14,17 +15,27 @@ internal static class Program
     private static int _failed;
 
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+        string? filter = args.Length >= 2 && args[0] == "--filter" ? args[1] : null;
 
         Console.WriteLine("=== Borderless Window Manager Integration & Unit Test Suite ===\n");
 
-        RunTest("Split math: 50/50 and 70/30 horizontal + negative-X monitor", TestSplitMath);
-        RunTest("Settings persistence & hotkey binding formatting", TestSettingsAndHotkeys);
-        RunTest("BrowserBridgeServer WebSocket handshake & command delivery", () => TestWebSocketBridgeAsync().GetAwaiter().GetResult());
-        RunTest("Win32 off-screen negative X/Y, borderless, split (50/50 & 70/30), focus switch, and restore-on-exit", TestRealWinFormsAndEdgeScenarios);
-        RunTest("MV3 Companion Extension end-to-end with Edge & BrowserBridgeServer", () => TestExtensionEndToEndAsync().GetAwaiter().GetResult());
+        void MaybeRun(string name, Action test)
+        {
+            if (filter != null && !name.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                return;
+            RunTest(name, test);
+        }
+
+        MaybeRun("Split math: 50/50 and 70/30 horizontal + negative-X monitor", TestSplitMath);
+        MaybeRun("Settings persistence & hotkey binding formatting", TestSettingsAndHotkeys);
+        MaybeRun("BrowserBridgeServer WebSocket handshake & command delivery", () => TestWebSocketBridgeAsync().GetAwaiter().GetResult());
+        MaybeRun("UiAutomationHelper bounded search performance", TestUiaBoundedSearchPerformance);
+        MaybeRun("WindowManagerService dynamic EVENT_OBJECT_LOCATIONCHANGE hook lifecycle", TestDynamicLocationHookLifecycle);
+        MaybeRun("Win32 off-screen negative X/Y, borderless, split (50/50 & 70/30), focus switch, and restore-on-exit", TestRealWinFormsAndEdgeScenarios);
+        MaybeRun("MV3 Companion Extension end-to-end with Edge & BrowserBridgeServer", () => TestExtensionEndToEndAsync().GetAwaiter().GetResult());
 
         Console.WriteLine($"\nSummary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -439,6 +450,102 @@ internal static class Program
             }
             try { if (edgeProc != null && !edgeProc.HasExited) edgeProc.Kill(); } catch { }
             await Task.Delay(300);
+            try { Directory.Delete(tempProfile, true); } catch { }
+        }
+    }
+
+    private static void TestUiaBoundedSearchPerformance()
+    {
+        // Bounded UIA miss performance on a 300-control window (should complete fast, well under 300ms)
+        using (var form = new Form { Text = "BWM UIA Miss Test", Width = 400, Height = 300 })
+        {
+            for (int i = 0; i < 300; i++)
+                form.Controls.Add(new Label { Text = $"L{i}" });
+            form.Show();
+            Application.DoEvents();
+
+            var sw = Stopwatch.StartNew();
+            bool missOk = WindowManagerService.TryGetChromiumViewportInsets(form.Handle, out _, out _, out _, out _, out _);
+            sw.Stop();
+
+            Assert(!missOk, "Expected UIA miss on plain WinForms window");
+            Assert(sw.ElapsedMilliseconds < 300, $"UIA search blocked calling thread for {sw.ElapsedMilliseconds}ms (expected < 300ms)");
+        }
+    }
+
+    private static void TestDynamicLocationHookLifecycle()
+    {
+        // 1. Dynamic EVENT_OBJECT_LOCATIONCHANGE hook: must NOT be installed when zero cropped windows are active
+        var locationHookField = typeof(WindowManagerService).GetField("_locationHook", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert(locationHookField != null, "Expected _locationHook field on WindowManagerService");
+
+        using (var wm = new WindowManagerService())
+        {
+            IntPtr initialHook = (IntPtr)locationHookField!.GetValue(wm)!;
+            Assert(initialHook == IntPtr.Zero, $"EVENT_OBJECT_LOCATIONCHANGE hook should not be installed at startup when 0 cropped windows are active (got 0x{initialHook:X})");
+        }
+
+        // 2. Dynamic hook lifecycle + direct UIA lookup on a real Edge window
+        string tempProfile = Path.Combine(Path.GetTempPath(), "bwm_i14_uia_" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempProfile);
+        string html = Path.Combine(tempProfile, "i14.html");
+        var sb = new StringBuilder("<!DOCTYPE html><html><head><title>BWM_Issue14_UIA</title></head><body><div>");
+        for (int i = 0; i < 2000; i++) sb.Append($"<div>Item {i} <span>x</span></div>");
+        sb.Append("</div></body></html>");
+        File.WriteAllText(html, sb.ToString());
+
+        Process? edgeProc = null;
+        IntPtr edgeHwnd = IntPtr.Zero;
+        try
+        {
+            edgeProc = Process.Start(new ProcessStartInfo
+            {
+                FileName = @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                Arguments = $"--user-data-dir=\"{tempProfile}\" --no-first-run --no-default-browser-check --new-window \"{new Uri(html).AbsoluteUri}\"",
+                UseShellExecute = false
+            });
+            for (int i = 0; i < 40; i++)
+            {
+                Thread.Sleep(150);
+                edgeHwnd = FindWindowByTitleContains("BWM_Issue14_UIA", "Chrome_WidgetWin_1");
+                if (edgeHwnd != IntPtr.Zero) break;
+            }
+            Assert(edgeHwnd != IntPtr.Zero, "Could not launch Edge window for Issue #14 test");
+            Thread.Sleep(900);
+
+            // Direct UiAutomationHelper lookup must still succeed on Edge and stay bounded
+            var uiaHelperType = typeof(WindowManagerService).Assembly.GetType("BorderlessWindowManager.Core.UiAutomationHelper");
+            var tryGetMethod = uiaHelperType!.GetMethod("TryGetBrowserViewportRect", BindingFlags.Public | BindingFlags.Static);
+            Win32.GetWindowRect(edgeHwnd, out var edgeWinRect);
+            object?[] uiaArgs = [edgeHwnd, edgeWinRect, default(Win32.RECT)];
+            var swUia = Stopwatch.StartNew();
+            bool uiaOk = (bool)tryGetMethod!.Invoke(null, uiaArgs)!;
+            swUia.Stop();
+            var viewportRect = (Win32.RECT)uiaArgs[2]!;
+            Assert(uiaOk && viewportRect.Height > 100 && viewportRect.Top > edgeWinRect.Top,
+                $"UiAutomationHelper failed to locate Edge viewport: ok={uiaOk}, rect={viewportRect}, win={edgeWinRect}");
+            Assert(swUia.ElapsedMilliseconds < 400, $"UiAutomationHelper on heavy-DOM Edge took {swUia.ElapsedMilliseconds}ms");
+
+            // Location hook turns ON only while a cropped window is active, and turns OFF after RestoreWindow
+            using var wm2 = new WindowManagerService();
+            Assert((IntPtr)locationHookField!.GetValue(wm2)! == IntPtr.Zero, "Location hook must start uninstalled");
+            Assert(wm2.EnableBorderless(edgeHwnd, WindowModificationMode.Borderless), "EnableBorderless on Edge failed");
+            var snap = wm2.GetSnapshot(edgeHwnd);
+            Assert(snap != null && snap.UsesRegionCrop, "Expected cropped browser snapshot");
+            Assert((IntPtr)locationHookField.GetValue(wm2)! != IntPtr.Zero, "Location hook must be installed while cropped window is active");
+
+            Assert(wm2.RestoreWindow(edgeHwnd), "RestoreWindow failed");
+            Assert((IntPtr)locationHookField.GetValue(wm2)! == IntPtr.Zero, "Location hook must unhook after last cropped window is restored");
+        }
+        finally
+        {
+            if (edgeHwnd != IntPtr.Zero)
+            {
+                Win32.GetWindowThreadProcessId(edgeHwnd, out uint pid);
+                try { Process.GetProcessById((int)pid).Kill(); } catch { }
+            }
+            try { if (edgeProc != null && !edgeProc.HasExited) edgeProc.Kill(); } catch { }
+            Thread.Sleep(300);
             try { Directory.Delete(tempProfile, true); } catch { }
         }
     }

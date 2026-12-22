@@ -78,14 +78,6 @@ public sealed class WindowManagerService : IDisposable
 
     private void InstallWinEventHooks()
     {
-        _locationHook = Win32.SetWinEventHook(
-            Win32.EVENT_OBJECT_LOCATIONCHANGE,
-            Win32.EVENT_OBJECT_LOCATIONCHANGE,
-            IntPtr.Zero,
-            _winEventDelegate,
-            0, 0,
-            Win32.WINEVENT_OUTOFCONTEXT | Win32.WINEVENT_SKIPOWNPROCESS);
-
         _destroyHook = Win32.SetWinEventHook(
             Win32.EVENT_OBJECT_DESTROY,
             Win32.EVENT_OBJECT_DESTROY,
@@ -93,6 +85,35 @@ public sealed class WindowManagerService : IDisposable
             _winEventDelegate,
             0, 0,
             Win32.WINEVENT_OUTOFCONTEXT | Win32.WINEVENT_SKIPOWNPROCESS);
+    }
+
+    private void UpdateLocationHookState()
+    {
+        if (_disposed)
+            return;
+
+        if (_uiContext != null && SynchronizationContext.Current != _uiContext)
+        {
+            _uiContext.Post(_ => UpdateLocationHookState(), null);
+            return;
+        }
+
+        bool needLocationHook = !_disposed && _snapshots.Values.Any(s => s.UsesRegionCrop);
+        if (needLocationHook && _locationHook == IntPtr.Zero)
+        {
+            _locationHook = Win32.SetWinEventHook(
+                Win32.EVENT_OBJECT_LOCATIONCHANGE,
+                Win32.EVENT_OBJECT_LOCATIONCHANGE,
+                IntPtr.Zero,
+                _winEventDelegate,
+                0, 0,
+                Win32.WINEVENT_OUTOFCONTEXT | Win32.WINEVENT_SKIPOWNPROCESS);
+        }
+        else if (!needLocationHook && _locationHook != IntPtr.Zero)
+        {
+            Win32.UnhookWinEvent(_locationHook);
+            _locationHook = IntPtr.Zero;
+        }
     }
 
     private void UpdateMouseHookState()
@@ -129,6 +150,7 @@ public sealed class WindowManagerService : IDisposable
             _snapshots.TryRemove(hwnd, out _);
             _lastRegionSizes.Remove(hwnd);
             UpdateMouseHookState();
+            UpdateLocationHookState();
             WindowStateChanged?.Invoke(hwnd, "Closed");
             return;
         }
@@ -601,6 +623,7 @@ public sealed class WindowManagerService : IDisposable
         snapshot.Mode = targetMode;
         snapshot.Title = Win32.GetWindowTitle(hwnd);
         UpdateMouseHookState();
+        UpdateLocationHookState();
         WindowStateChanged?.Invoke(hwnd, targetMode.ToString());
         return true;
     }
@@ -696,6 +719,7 @@ public sealed class WindowManagerService : IDisposable
         if (!Win32.IsWindow(hwnd))
         {
             UpdateMouseHookState();
+            UpdateLocationHookState();
             return false;
         }
 
@@ -723,6 +747,7 @@ public sealed class WindowManagerService : IDisposable
         }
 
         UpdateMouseHookState();
+        UpdateLocationHookState();
         WindowStateChanged?.Invoke(hwnd, "Restored");
         return true;
     }
