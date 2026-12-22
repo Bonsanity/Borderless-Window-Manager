@@ -4,6 +4,7 @@ using System.IO;
 using System.Windows.Forms;
 using BorderlessWindowManager.Config;
 using BorderlessWindowManager.Core;
+using BorderlessWindowManager.Native;
 
 namespace BorderlessWindowManager.UI;
 
@@ -256,7 +257,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         return besideExe;
     }
 
-    private static Icon CreateAppIcon()
+    internal static Icon CreateAppIcon()
     {
         using var bmp = new Bitmap(32, 32);
         using (var g = Graphics.FromImage(bmp))
@@ -274,7 +275,15 @@ public sealed class TrayApplicationContext : ApplicationContext
             g.DrawLine(pen, 16, 4, 16, 28);
         }
         IntPtr hIcon = bmp.GetHicon();
-        return (Icon)Icon.FromHandle(hIcon).Clone();
+        try
+        {
+            using var tempIcon = Icon.FromHandle(hIcon);
+            return (Icon)tempIcon.Clone();
+        }
+        finally
+        {
+            Win32.DestroyIcon(hIcon);
+        }
     }
 
     protected override void ExitThreadCore()

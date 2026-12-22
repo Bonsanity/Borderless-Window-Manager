@@ -36,11 +36,15 @@ public sealed class BrowserBridgeServer : IDisposable
 
     private async Task AcceptLoopAsync(CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested && _listener != null)
+        while (!ct.IsCancellationRequested)
         {
+            var listener = _listener;
+            if (listener == null)
+                break;
+
             try
             {
-                var tcpClient = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+                var tcpClient = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
                 _ = Task.Run(() => HandleClientAsync(tcpClient, ct), ct);
             }
             catch (OperationCanceledException)
@@ -233,12 +237,14 @@ public sealed class BrowserBridgeServer : IDisposable
     public void Dispose()
     {
         _cts?.Cancel();
-        try { _listener?.Stop(); } catch { }
+        try { _listener?.Dispose(); } catch { }
+        _listener = null;
         foreach (var kvp in _clients)
         {
             try { kvp.Value.Dispose(); } catch { }
         }
         _clients.Clear();
         _cts?.Dispose();
+        _cts = null;
     }
 }

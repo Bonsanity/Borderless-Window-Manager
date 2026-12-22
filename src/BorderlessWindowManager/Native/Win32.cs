@@ -82,10 +82,6 @@ public static class Win32
     // GetAncestor flags
     public const uint GA_ROOT = 2;
 
-    // WM_GETOBJECT for triggering Chromium LegacyRenderWidgetHostHWND creation
-    public const uint WM_GETOBJECT = 0x003D;
-    public const uint SMTO_ABORTIFHUNG = 0x0002;
-
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT
     {
@@ -117,17 +113,6 @@ public static class Win32
         public RECT rcMonitor;
         public RECT rcWork;
         public uint dwFlags;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct WINDOWPLACEMENT
-    {
-        public int length;
-        public int flags;
-        public int showCmd;
-        public POINT ptMinPosition;
-        public POINT ptMaxPosition;
-        public RECT rcNormalPosition;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -167,12 +152,6 @@ public static class Win32
 
     [DllImport("user32.dll")]
     public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-
-    [DllImport("user32.dll")]
-    public static extern bool GetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
-
-    [DllImport("user32.dll")]
-    public static extern bool SetWindowPlacement(IntPtr hWnd, [In] ref WINDOWPLACEMENT lpwndpl);
 
     [DllImport("user32.dll")]
     public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
@@ -232,7 +211,7 @@ public static class Win32
     public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
 
     [DllImport("user32.dll", SetLastError = true)]
-    public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+    public static extern bool DestroyIcon(IntPtr hIcon);
 
     [DllImport("user32.dll")]
     public static extern short GetAsyncKeyState(int vKey);

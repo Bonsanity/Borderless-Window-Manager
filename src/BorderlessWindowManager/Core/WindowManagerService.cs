@@ -8,7 +8,7 @@ namespace BorderlessWindowManager.Core;
 public sealed class WindowManagerService : IDisposable
 {
     private readonly ConcurrentDictionary<IntPtr, WindowStateSnapshot> _snapshots = new();
-    private readonly Dictionary<IntPtr, (int Width, int Height)> _lastRegionSizes = new();
+    private readonly ConcurrentDictionary<IntPtr, (int Width, int Height)> _lastRegionSizes = new();
     private readonly Win32.WinEventDelegate _winEventDelegate;
     private readonly Win32.LowLevelMouseProc _mouseHookDelegate;
     private readonly SynchronizationContext? _uiContext;
@@ -127,7 +127,7 @@ public sealed class WindowManagerService : IDisposable
         if (eventType == Win32.EVENT_OBJECT_DESTROY)
         {
             _snapshots.TryRemove(hwnd, out _);
-            _lastRegionSizes.Remove(hwnd);
+            _lastRegionSizes.TryRemove(hwnd, out _);
             UpdateMouseHookState();
             WindowStateChanged?.Invoke(hwnd, "Closed");
             return;
@@ -415,12 +415,9 @@ public sealed class WindowManagerService : IDisposable
     {
         Win32.GetWindowRect(hwnd, out var rect);
         var dwmBounds = Win32.GetDwmFrameBounds(hwnd);
-        var placement = new Win32.WINDOWPLACEMENT { length = Marshal.SizeOf<Win32.WINDOWPLACEMENT>() };
-        Win32.GetWindowPlacement(hwnd, ref placement);
         long style = Win32.GetWindowLongPtr(hwnd, Win32.GWL_STYLE).ToInt64();
         long exStyle = Win32.GetWindowLongPtr(hwnd, Win32.GWL_EXSTYLE).ToInt64();
         bool maximized = Win32.IsZoomed(hwnd);
-        uint dpi = Win32.GetDpiForWindow(hwnd);
 
         Win32.GetWindowThreadProcessId(hwnd, out uint pid);
         string procName = string.Empty;
@@ -434,11 +431,9 @@ public sealed class WindowManagerService : IDisposable
             ClassName = Win32.GetWindowClassName(hwnd),
             OriginalRect = rect,
             OriginalDwmBounds = dwmBounds,
-            OriginalPlacement = placement,
             OriginalStyle = style,
             OriginalExStyle = exStyle,
             WasMaximized = maximized,
-            OriginalDpi = dpi,
             Mode = WindowModificationMode.None
         };
     }
@@ -691,7 +686,7 @@ public sealed class WindowManagerService : IDisposable
         if (!_snapshots.TryRemove(hwnd, out var snapshot))
             return false;
 
-        _lastRegionSizes.Remove(hwnd);
+        _lastRegionSizes.TryRemove(hwnd, out _);
 
         if (!Win32.IsWindow(hwnd))
         {

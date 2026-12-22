@@ -18,11 +18,9 @@ public sealed class WindowStateSnapshot
 
     public required Win32.RECT OriginalRect { get; init; }
     public required Win32.RECT OriginalDwmBounds { get; init; }
-    public required Win32.WINDOWPLACEMENT OriginalPlacement { get; init; }
     public required long OriginalStyle { get; init; }
     public required long OriginalExStyle { get; init; }
     public required bool WasMaximized { get; init; }
-    public required uint OriginalDpi { get; init; }
 
     // Viewport crop insets relative to GetWindowRect when Chromium viewport cropping is active
     public int CropLeft { get; set; }
