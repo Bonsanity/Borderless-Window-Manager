@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
@@ -10,11 +11,24 @@ namespace BorderlessWindowManager.Core;
 
 public sealed class BrowserBridgeServer : IDisposable
 {
+    private sealed class ClientConnection
+    {
+        public WebSocket Socket { get; }
+        public SemaphoreSlim WriteLock { get; } = new(1, 1);
+
+        public ClientConnection(WebSocket socket)
+        {
+            Socket = socket;
+        }
+    }
+
     private readonly int _port;
-    private readonly ConcurrentDictionary<Guid, WebSocket> _clients = new();
+    private readonly ConcurrentDictionary<Guid, ClientConnection> _clients = new();
     private CancellationTokenSource? _cts;
     private TcpListener? _listener;
     private Task? _acceptLoopTask;
+
+    internal Func<Stream, WebSocket>? WebSocketFactoryForTest { get; set; }
 
     public event Action<int>? ClientCountChanged;
     public int ConnectedClientCount => _clients.Count;
@@ -96,8 +110,11 @@ public sealed class BrowserBridgeServer : IDisposable
             await stream.WriteAsync(handshakeBytes, ct).ConfigureAwait(false);
             await stream.FlushAsync(ct).ConfigureAwait(false);
 
-            ws = WebSocket.CreateFromStream(stream, isServer: true, subProtocol: null, keepAliveInterval: TimeSpan.FromSeconds(25));
-            _clients[clientId] = ws;
+            ws = WebSocketFactoryForTest != null
+                ? WebSocketFactoryForTest(stream)
+                : WebSocket.CreateFromStream(stream, isServer: true, subProtocol: null, keepAliveInterval: TimeSpan.FromSeconds(25));
+            var conn = new ClientConnection(ws);
+            _clients[clientId] = conn;
             ClientCountChanged?.Invoke(_clients.Count);
 
             var buffer = new byte[4096];
@@ -106,7 +123,7 @@ public sealed class BrowserBridgeServer : IDisposable
                 var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct).ConfigureAwait(false);
                 if (result.MessageType == WebSocketMessageType.Close)
                 {
-                    await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "Closing", CancellationToken.None).ConfigureAwait(false);
+                    await CloseClientAsync(conn).ConfigureAwait(false);
                     break;
                 }
                 if (result.MessageType == WebSocketMessageType.Text)
@@ -114,7 +131,7 @@ public sealed class BrowserBridgeServer : IDisposable
                     string msg = Encoding.UTF8.GetString(buffer, 0, result.Count);
                     if (msg.Contains("\"ping\"", StringComparison.Ordinal))
                     {
-                        await SendRawAsync(ws, "{\"cmd\":\"pong\"}", ct).ConfigureAwait(false);
+                        await SendRawAsync(conn, "{\"cmd\":\"pong\"}", ct).ConfigureAwait(false);
                     }
                 }
             }
@@ -125,11 +142,16 @@ public sealed class BrowserBridgeServer : IDisposable
         }
         finally
         {
-            if (_clients.TryRemove(clientId, out _))
-                ClientCountChanged?.Invoke(_clients.Count);
+            RemoveClient(clientId);
             ws?.Dispose();
             tcpClient.Dispose();
         }
+    }
+
+    private void RemoveClient(Guid clientId)
+    {
+        if (_clients.TryRemove(clientId, out _))
+            ClientCountChanged?.Invoke(_clients.Count);
     }
 
     public async Task<bool> SendCommandAsync(string command, string? windowTitle = null)
@@ -146,26 +168,60 @@ public sealed class BrowserBridgeServer : IDisposable
         bool anySent = false;
         foreach (var kvp in _clients)
         {
-            if (kvp.Value.State == WebSocketState.Open)
+            if (kvp.Value.Socket.State == WebSocketState.Open)
             {
                 try
                 {
-                    await SendRawAsync(kvp.Value, payload, CancellationToken.None).ConfigureAwait(false);
-                    anySent = true;
+                    if (await SendRawAsync(kvp.Value, payload, CancellationToken.None).ConfigureAwait(false))
+                        anySent = true;
+                    else
+                        RemoveClient(kvp.Key);
                 }
                 catch
                 {
-                    _clients.TryRemove(kvp.Key, out _);
+                    RemoveClient(kvp.Key);
+                    try { kvp.Value.Socket.Abort(); } catch { }
                 }
+            }
+            else
+            {
+                RemoveClient(kvp.Key);
             }
         }
         return anySent;
     }
 
-    private static Task SendRawAsync(WebSocket ws, string text, CancellationToken ct)
+    private static async Task<bool> SendRawAsync(ClientConnection conn, string text, CancellationToken ct)
     {
-        byte[] bytes = Encoding.UTF8.GetBytes(text);
-        return ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, endOfMessage: true, ct);
+        await conn.WriteLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (conn.Socket.State != WebSocketState.Open)
+                return false;
+
+            byte[] bytes = Encoding.UTF8.GetBytes(text);
+            await conn.Socket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, endOfMessage: true, ct).ConfigureAwait(false);
+            return true;
+        }
+        finally
+        {
+            conn.WriteLock.Release();
+        }
+    }
+
+    private static async Task CloseClientAsync(ClientConnection conn)
+    {
+        await conn.WriteLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (conn.Socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+                await conn.Socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Closing", CancellationToken.None).ConfigureAwait(false);
+        }
+        catch { }
+        finally
+        {
+            conn.WriteLock.Release();
+        }
     }
 
     private static async Task<string> ReadHttpHeaderAsync(NetworkStream stream, CancellationToken ct)
@@ -236,7 +292,7 @@ public sealed class BrowserBridgeServer : IDisposable
         try { _listener?.Stop(); } catch { }
         foreach (var kvp in _clients)
         {
-            try { kvp.Value.Dispose(); } catch { }
+            try { kvp.Value.Socket.Dispose(); } catch { }
         }
         _clients.Clear();
         _cts?.Dispose();

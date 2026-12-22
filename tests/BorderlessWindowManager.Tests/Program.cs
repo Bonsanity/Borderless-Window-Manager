@@ -14,20 +14,38 @@ internal static class Program
     private static int _failed;
 
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
 
+        bool unitOnly = args.Contains("--unit") || args.Contains("--no-edge");
+        string? filter = null;
+        int filterIdx = Array.IndexOf(args, "--filter");
+        if (filterIdx >= 0 && filterIdx + 1 < args.Length)
+            filter = args[filterIdx + 1];
+
         Console.WriteLine("=== Borderless Window Manager Integration & Unit Test Suite ===\n");
 
-        RunTest("Split math: 50/50 and 70/30 horizontal + negative-X monitor", TestSplitMath);
-        RunTest("Settings persistence & hotkey binding formatting", TestSettingsAndHotkeys);
-        RunTest("BrowserBridgeServer WebSocket handshake & command delivery", () => TestWebSocketBridgeAsync().GetAwaiter().GetResult());
-        RunTest("Win32 off-screen negative X/Y, borderless, split (50/50 & 70/30), focus switch, and restore-on-exit", TestRealWinFormsAndEdgeScenarios);
-        RunTest("MV3 Companion Extension end-to-end with Edge & BrowserBridgeServer", () => TestExtensionEndToEndAsync().GetAwaiter().GetResult());
+        RunTestIfMatch("Split math: 50/50 and 70/30 horizontal + negative-X monitor", TestSplitMath, filter);
+        RunTestIfMatch("Settings persistence & hotkey binding formatting", TestSettingsAndHotkeys, filter);
+        RunTestIfMatch("BrowserBridgeServer WebSocket handshake & command delivery", () => TestWebSocketBridgeAsync().GetAwaiter().GetResult(), filter);
+        RunTestIfMatch("Bridge concurrent ping vs SendCommandAsync & ClientCountChanged consistency (Issue #2)", () => TestBridgeConcurrentSendAndCountAsync().GetAwaiter().GetResult(), filter);
+
+        if (!unitOnly)
+        {
+            RunTestIfMatch("Win32 off-screen negative X/Y, borderless, split (50/50 & 70/30), focus switch, and restore-on-exit", TestRealWinFormsAndEdgeScenarios, filter);
+            RunTestIfMatch("MV3 Companion Extension end-to-end with Edge & BrowserBridgeServer", () => TestExtensionEndToEndAsync().GetAwaiter().GetResult(), filter);
+        }
 
         Console.WriteLine($"\nSummary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
+    }
+
+    private static void RunTestIfMatch(string name, Action test, string? filter)
+    {
+        if (!string.IsNullOrEmpty(filter) && !name.Contains(filter, StringComparison.OrdinalIgnoreCase))
+            return;
+        RunTest(name, test);
     }
 
     private static void RunTest(string name, Action test)
@@ -131,6 +149,246 @@ internal static class Program
         Assert(received.Contains("enter_fullscreen") && received.Contains("YouTube"), $"Unexpected WS payload: {received}");
 
         await client.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", CancellationToken.None);
+    }
+
+    private static async Task TestBridgeConcurrentSendAndCountAsync()
+    {
+        const int port = 48102;
+        using var bridge = new BrowserBridgeServer(port);
+        int lastObservedCount = -1;
+        int countChangedEvents = 0;
+        bridge.ClientCountChanged += c =>
+        {
+            Volatile.Write(ref lastObservedCount, c);
+            Interlocked.Increment(ref countChangedEvents);
+        };
+        bridge.Start();
+
+        using var client = new ClientWebSocket();
+        client.Options.SetRequestHeader("Origin", "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        await client.ConnectAsync(new Uri($"ws://127.0.0.1:{port}"), CancellationToken.None);
+
+        for (int i = 0; i < 40 && bridge.ConnectedClientCount == 0; i++)
+            await Task.Delay(25);
+        Assert(bridge.ConnectedClientCount == 1, $"Expected 1 connected client, got {bridge.ConnectedClientCount}");
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        byte[] pingBytes = Encoding.UTF8.GetBytes("{\"cmd\":\"ping\"}");
+        int pongsReceived = 0;
+        int commandsReceived = 0;
+
+        var pinger = Task.Run(async () =>
+        {
+            try
+            {
+                while (!cts.IsCancellationRequested && client.State == WebSocketState.Open)
+                {
+                    await client.SendAsync(pingBytes, WebSocketMessageType.Text, true, cts.Token);
+                    await Task.Yield();
+                }
+            }
+            catch { }
+        });
+
+        var reader = Task.Run(async () =>
+        {
+            var recvBuf = new byte[1024 * 1024];
+            var msgStream = new MemoryStream();
+            int msgCount = 0;
+            try
+            {
+                while (!cts.IsCancellationRequested && client.State == WebSocketState.Open)
+                {
+                    var res = await client.ReceiveAsync(recvBuf, cts.Token);
+                    if (res.MessageType == WebSocketMessageType.Close) break;
+                    msgStream.Write(recvBuf, 0, res.Count);
+                    if (!res.EndOfMessage) continue;
+
+                    string msg = Encoding.UTF8.GetString(msgStream.GetBuffer(), 0, (int)msgStream.Position);
+                    msgStream.SetLength(0);
+                    if (msg.Contains("\"pong\"", StringComparison.Ordinal))
+                        Interlocked.Increment(ref pongsReceived);
+                    else if (msg.Contains("\"enter_fullscreen\"", StringComparison.Ordinal))
+                        Interlocked.Increment(ref commandsReceived);
+
+                    if (++msgCount % 4 == 0)
+                        await Task.Delay(1, cts.Token);
+                }
+            }
+            catch { }
+        });
+
+        string sendFailure = "";
+        string titlePayload = new string('W', 512 * 1024);
+        var sw = Stopwatch.StartNew();
+
+        var senders = Enumerable.Range(0, 4).Select(workerId => Task.Run(async () =>
+        {
+            int i = 0;
+            while (sw.ElapsedMilliseconds < 1500 && string.IsNullOrEmpty(Volatile.Read(ref sendFailure)))
+            {
+                bool ok = await bridge.SendCommandAsync("enter_fullscreen", $"{titlePayload}_{workerId}_{i++}");
+                if (!ok || bridge.ConnectedClientCount != 1 || client.State != WebSocketState.Open)
+                {
+                    Volatile.Write(ref sendFailure, $"Sender{workerId} failed at iter {i}: ok={ok}, count={bridge.ConnectedClientCount}, state={client.State}");
+                    break;
+                }
+            }
+        })).ToArray();
+
+        await Task.WhenAll(senders);
+        Assert(string.IsNullOrEmpty(sendFailure), sendFailure);
+        Assert(bridge.ConnectedClientCount == 1 && client.State == WebSocketState.Open,
+            $"Client dropped/aborted during concurrent sends: count={bridge.ConnectedClientCount}, state={client.State}");
+
+        // Cleanly close client via CloseAsync before cancelling reader/pinger CTS,
+        // wait: first verify ClientCountChanged when client aborts abruptly!
+        await Task.Delay(50);
+        Assert(pongsReceived > 0, "Expected at least one pong response during concurrent test");
+        Assert(commandsReceived > 0, "Expected at least one command delivered during concurrent test");
+
+        client.Abort();
+        cts.Cancel();
+        await Task.WhenAll(pinger, reader);
+        for (int i = 0; i < 40 && bridge.ConnectedClientCount > 0; i++)
+        {
+            await bridge.SendCommandAsync("exit_fullscreen", "Win");
+            await Task.Delay(25);
+        }
+
+        Assert(bridge.ConnectedClientCount == 0, $"Expected 0 clients after abort, got {bridge.ConnectedClientCount}");
+        for (int i = 0; i < 20 && Volatile.Read(ref lastObservedCount) != 0; i++)
+            await Task.Delay(25);
+        Assert(Volatile.Read(ref lastObservedCount) == 0, $"Expected ClientCountChanged(0), last observed was {Volatile.Read(ref lastObservedCount)}");
+
+        // Deterministic WebSocket contract & SendCommandAsync error-removal ClientCountChanged test
+        const int strictPort = 48112;
+        using var strictBridge = new BrowserBridgeServer(strictPort);
+        StrictContractWebSocket? activeStrictWs = null;
+        var strictCountEvents = new List<int>();
+        strictBridge.ClientCountChanged += c => { lock (strictCountEvents) strictCountEvents.Add(c); };
+        strictBridge.WebSocketFactoryForTest = stream =>
+        {
+            var inner = WebSocket.CreateFromStream(stream, isServer: true, subProtocol: null, keepAliveInterval: TimeSpan.FromSeconds(25));
+            activeStrictWs = new StrictContractWebSocket(inner);
+            return activeStrictWs;
+        };
+        strictBridge.Start();
+
+        using var strictClient = new ClientWebSocket();
+        strictClient.Options.SetRequestHeader("Origin", "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        await strictClient.ConnectAsync(new Uri($"ws://127.0.0.1:{strictPort}"), CancellationToken.None);
+        for (int i = 0; i < 40 && strictBridge.ConnectedClientCount == 0; i++)
+            await Task.Delay(20);
+        Assert(strictBridge.ConnectedClientCount == 1 && activeStrictWs != null, "Expected 1 StrictContractWebSocket client");
+
+        using var strictCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var strictPinger = Task.Run(async () =>
+        {
+            try
+            {
+                for (int i = 0; i < 20 && !strictCts.IsCancellationRequested; i++)
+                {
+                    await strictClient.SendAsync(pingBytes, WebSocketMessageType.Text, true, strictCts.Token);
+                    await Task.Delay(5, strictCts.Token);
+                }
+            }
+            catch { }
+        });
+        var strictReader = Task.Run(async () =>
+        {
+            var buf = new byte[4096];
+            try
+            {
+                while (!strictCts.IsCancellationRequested && strictClient.State == WebSocketState.Open)
+                {
+                    var r = await strictClient.ReceiveAsync(buf, strictCts.Token);
+                    if (r.MessageType == WebSocketMessageType.Close) break;
+                }
+            }
+            catch { }
+        });
+
+        var sendTasks = Enumerable.Range(0, 6).Select(i => strictBridge.SendCommandAsync("enter_fullscreen", $"Strict_{i}")).ToArray();
+        bool[] strictSent = await Task.WhenAll(sendTasks);
+        await strictPinger;
+        Assert(strictSent.All(x => x), "All concurrent SendCommandAsync calls should succeed when serialized");
+        Assert(Volatile.Read(ref activeStrictWs!.ConcurrentViolationCount) == 0,
+            $"Detected {activeStrictWs.ConcurrentViolationCount} concurrent WebSocket.SendAsync/CloseAsync calls!");
+        Assert(strictBridge.ConnectedClientCount == 1, $"Expected client still connected, got {strictBridge.ConnectedClientCount}");
+
+        // Simulate transport write failure during SendCommandAsync while ReceiveAsync is still idle
+        activeStrictWs.FailNextSend = true;
+        bool failResult = await strictBridge.SendCommandAsync("exit_fullscreen", "Strict");
+        Assert(!failResult, "Expected SendCommandAsync to return false on write failure");
+        Assert(strictBridge.ConnectedClientCount == 0, $"Expected 0 connected clients after SendCommandAsync failure, got {strictBridge.ConnectedClientCount}");
+        lock (strictCountEvents)
+        {
+            Assert(strictCountEvents.Contains(0), $"ClientCountChanged(0) was NOT raised when SendCommandAsync removed failed client! Events=[{string.Join(",", strictCountEvents)}]");
+        }
+
+        strictCts.Cancel();
+        await strictReader;
+    }
+
+    private sealed class StrictContractWebSocket : WebSocket
+    {
+        private readonly WebSocket _inner;
+        private int _inFlightSend;
+        public bool FailNextSend { get; set; }
+        public int ConcurrentViolationCount;
+
+        public StrictContractWebSocket(WebSocket inner) => _inner = inner;
+        public override WebSocketCloseStatus? CloseStatus => _inner.CloseStatus;
+        public override string? CloseStatusDescription => _inner.CloseStatusDescription;
+        public override WebSocketState State => _inner.State;
+        public override string? SubProtocol => _inner.SubProtocol;
+        public override void Abort() => _inner.Abort();
+        public override void Dispose() => _inner.Dispose();
+        public override Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken cancellationToken)
+            => _inner.ReceiveAsync(buffer, cancellationToken);
+
+        public override async Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken)
+        {
+            if (Interlocked.Increment(ref _inFlightSend) > 1)
+            {
+                Interlocked.Increment(ref ConcurrentViolationCount);
+                Interlocked.Decrement(ref _inFlightSend);
+                throw new InvalidOperationException("Only one outstanding SendAsync/CloseAsync is allowed per WebSocket.");
+            }
+            try
+            {
+                await Task.Delay(5, cancellationToken).ConfigureAwait(false);
+                if (FailNextSend)
+                    throw new WebSocketException("Simulated send failure");
+                await _inner.SendAsync(buffer, messageType, endOfMessage, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _inFlightSend);
+            }
+        }
+
+        public override async Task CloseAsync(WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken)
+        {
+            if (Interlocked.Increment(ref _inFlightSend) > 1)
+            {
+                Interlocked.Increment(ref ConcurrentViolationCount);
+                Interlocked.Decrement(ref _inFlightSend);
+                throw new InvalidOperationException("Only one outstanding SendAsync/CloseAsync is allowed per WebSocket.");
+            }
+            try
+            {
+                await _inner.CloseAsync(closeStatus, statusDescription, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _inFlightSend);
+            }
+        }
+
+        public override Task CloseOutputAsync(WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken)
+            => _inner.CloseOutputAsync(closeStatus, statusDescription, cancellationToken);
     }
 
     private static void TestRealWinFormsAndEdgeScenarios()
