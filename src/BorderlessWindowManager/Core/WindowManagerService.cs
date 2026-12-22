@@ -19,6 +19,11 @@ public sealed class WindowManagerService : IDisposable
     private bool _offScreenMovementEnabled = true;
     private bool _disposed;
 
+    internal bool AllowOwnProcessForTest { get; set; }
+    internal Func<int, bool>? IsKeyDownForTest { get; set; }
+    internal Func<Win32.POINT, IntPtr>? RootWindowAtPointForTest { get; set; }
+    internal Func<IntPtr, bool>? CanQuickDragForTest { get; set; }
+
     // Alt-drag hook & off-hook background worker state
     private enum DragMode { None, Move, Resize }
     private DragMode _dragMode = DragMode.None;
@@ -189,12 +194,21 @@ public sealed class WindowManagerService : IDisposable
                 }
             }
             else if ((msg == Win32.WM_LBUTTONDOWN || msg == Win32.WM_RBUTTONDOWN) &&
-                     (Win32.GetAsyncKeyState(Win32.VK_MENU) & 0x8000) != 0)
+                     (IsKeyDownForTest?.Invoke(Win32.VK_MENU) ?? (Win32.GetAsyncKeyState(Win32.VK_MENU) & 0x8000) != 0))
             {
                 var pt = Marshal.PtrToStructure<Win32.MSLLHOOKSTRUCT>(lParam).pt;
-                IntPtr hitHwnd = Win32.WindowFromPoint(pt);
-                IntPtr rootHwnd = hitHwnd != IntPtr.Zero ? Win32.GetAncestor(hitHwnd, Win32.GA_ROOT) : IntPtr.Zero;
-                if (rootHwnd != IntPtr.Zero && CanQuickDragWindow(rootHwnd))
+                IntPtr rootHwnd;
+                if (RootWindowAtPointForTest != null)
+                {
+                    rootHwnd = RootWindowAtPointForTest(pt);
+                }
+                else
+                {
+                    IntPtr hitHwnd = Win32.WindowFromPoint(pt);
+                    rootHwnd = hitHwnd != IntPtr.Zero ? Win32.GetAncestor(hitHwnd, Win32.GA_ROOT) : IntPtr.Zero;
+                }
+                bool canDrag = CanQuickDragForTest != null ? CanQuickDragForTest(rootHwnd) : CanQuickDragWindow(rootHwnd);
+                if (rootHwnd != IntPtr.Zero && canDrag)
                 {
                     bool allowDrag = _offScreenMovementEnabled || _snapshots.ContainsKey(rootHwnd);
                     if (allowDrag)
@@ -224,6 +238,21 @@ public sealed class WindowManagerService : IDisposable
         }
 
         return Win32.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+    }
+
+    internal IntPtr InvokeLowLevelMouseForTest(int nCode, int msg, Win32.POINT pt)
+    {
+        var hookStruct = new Win32.MSLLHOOKSTRUCT { pt = pt };
+        IntPtr ptr = Marshal.AllocHGlobal(Marshal.SizeOf<Win32.MSLLHOOKSTRUCT>());
+        try
+        {
+            Marshal.StructureToPtr(hookStruct, ptr, false);
+            return OnLowLevelMouse(nCode, new IntPtr(msg), ptr);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(ptr);
+        }
     }
 
     private void EndDragFromHook()
@@ -345,7 +374,13 @@ public sealed class WindowManagerService : IDisposable
             or "Windows.UI.Core.CoreWindow" or "NotifyIconOverflowWindow" or "TopLevelWindowForOverflowXamlIsland");
     }
 
-    public static bool CanManageWindow(IntPtr hwnd)
+    public static bool CanManageWindow(IntPtr hwnd) =>
+        CanManageWindow(hwnd, allowOwnProcess: false);
+
+    private bool CanManageTargetWindow(IntPtr hwnd) =>
+        CanManageWindow(hwnd, AllowOwnProcessForTest);
+
+    internal static bool CanManageWindow(IntPtr hwnd, bool allowOwnProcess)
     {
         if (hwnd == IntPtr.Zero || !Win32.IsWindow(hwnd) || !Win32.IsWindowVisible(hwnd))
             return false;
@@ -354,7 +389,7 @@ public sealed class WindowManagerService : IDisposable
             return false;
 
         Win32.GetWindowThreadProcessId(hwnd, out uint pid);
-        if (pid == 0 || pid == Environment.ProcessId)
+        if (pid == 0 || (!allowOwnProcess && pid == Environment.ProcessId))
             return false;
 
         long style = Win32.GetWindowLongPtr(hwnd, Win32.GWL_STYLE).ToInt64();
@@ -445,7 +480,7 @@ public sealed class WindowManagerService : IDisposable
 
     public WindowStateSnapshot? CaptureSnapshotIfNeeded(IntPtr hwnd)
     {
-        if (!CanManageWindow(hwnd))
+        if (!CanManageTargetWindow(hwnd))
             return null;
 
         var snapshot = _snapshots.GetOrAdd(hwnd, h => CreateTransientInfo(h));
@@ -529,7 +564,7 @@ public sealed class WindowManagerService : IDisposable
 
     public bool EnableBorderless(IntPtr hwnd, WindowModificationMode targetMode = WindowModificationMode.Borderless, Win32.RECT? desiredVisibleRect = null)
     {
-        if (!CanManageWindow(hwnd))
+        if (!CanManageTargetWindow(hwnd))
             return false;
 
         var snapshot = CaptureSnapshotIfNeeded(hwnd);
@@ -624,7 +659,7 @@ public sealed class WindowManagerService : IDisposable
 
     public bool MoveAndResizeVisibleBounds(IntPtr hwnd, Win32.RECT targetVisibleRect, bool allowOffScreen = true)
     {
-        if (!CanManageWindow(hwnd))
+        if (!CanManageTargetWindow(hwnd))
             return false;
 
         var snapshot = CaptureSnapshotIfNeeded(hwnd);
@@ -675,7 +710,7 @@ public sealed class WindowManagerService : IDisposable
 
     public bool MoveAndResizeRaw(IntPtr hwnd, int x, int y, int width, int height)
     {
-        if (!CanManageWindow(hwnd))
+        if (!CanManageTargetWindow(hwnd))
             return false;
 
         CaptureSnapshotIfNeeded(hwnd);

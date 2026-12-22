@@ -64,13 +64,15 @@ public sealed class AppSettings
         "BorderlessWindowManager",
         "settings.json");
 
-    public static AppSettings Load()
+    public static AppSettings Load() => Load(SettingsPath);
+
+    internal static AppSettings Load(string path)
     {
         try
         {
-            if (File.Exists(SettingsPath))
+            if (File.Exists(path))
             {
-                string json = File.ReadAllText(SettingsPath);
+                string json = File.ReadAllText(path);
                 var loaded = JsonSerializer.Deserialize<AppSettings>(json);
                 if (loaded != null) return loaded;
             }
@@ -82,13 +84,15 @@ public sealed class AppSettings
         return new AppSettings();
     }
 
-    public void Save()
+    public void Save() => Save(SettingsPath);
+
+    internal void Save(string path)
     {
-        string? dir = Path.GetDirectoryName(SettingsPath);
+        string? dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir))
             Directory.CreateDirectory(dir);
 
         string json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
-        File.WriteAllText(SettingsPath, json);
+        File.WriteAllText(path, json);
     }
 }

@@ -1,0 +1,30 @@
+name: Build and Test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 9 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Restore dependencies
+        run: dotnet restore BorderlessWindowManager.sln
+
+      - name: Build Release
+        run: dotnet build BorderlessWindowManager.sln --configuration Release --no-restore
+
+      - name: Run Unit and Bridge Tests
+        run: dotnet test BorderlessWindowManager.sln --configuration Release --no-build --filter "Category!=E2E" --verbosity normal

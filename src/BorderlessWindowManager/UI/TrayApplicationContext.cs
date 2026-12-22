@@ -20,9 +20,17 @@ public sealed class TrayApplicationContext : ApplicationContext
     private readonly ToolStripMenuItem _mnuOffScreen;
     private readonly ToolStripMenuItem _mnuStatus;
 
-    public TrayApplicationContext()
+    internal int BridgePort => _bridge.Port;
+    internal bool OffScreenMovementEnabled => _windowManager.OffScreenMovementEnabled;
+    internal ContextMenuStrip? ContextMenu => _notifyIcon.ContextMenuStrip;
+
+    public TrayApplicationContext() : this(AppSettings.Load())
     {
-        _settings = AppSettings.Load();
+    }
+
+    internal TrayApplicationContext(AppSettings settings)
+    {
+        _settings = settings;
         _windowManager = new WindowManagerService
         {
             OffScreenMovementEnabled = _settings.OffScreenMovementDefault
@@ -178,6 +186,8 @@ public sealed class TrayApplicationContext : ApplicationContext
                 break;
         }
     }
+
+    internal void ToggleOffScreenModeForTest() => ToggleOffScreenMode();
 
     private void ToggleOffScreenMode()
     {

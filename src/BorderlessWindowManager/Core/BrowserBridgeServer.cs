@@ -11,6 +11,7 @@ namespace BorderlessWindowManager.Core;
 public sealed class BrowserBridgeServer : IDisposable
 {
     private readonly int _port;
+    private int _boundPort;
     private readonly ConcurrentDictionary<Guid, WebSocket> _clients = new();
     private CancellationTokenSource? _cts;
     private TcpListener? _listener;
@@ -18,7 +19,7 @@ public sealed class BrowserBridgeServer : IDisposable
 
     public event Action<int>? ClientCountChanged;
     public int ConnectedClientCount => _clients.Count;
-    public int Port => _port;
+    public int Port => _boundPort != 0 ? _boundPort : _port;
 
     public BrowserBridgeServer(int port = 47832)
     {
@@ -31,6 +32,7 @@ public sealed class BrowserBridgeServer : IDisposable
         _cts = new CancellationTokenSource();
         _listener = new TcpListener(IPAddress.Loopback, _port);
         _listener.Start();
+        _boundPort = ((IPEndPoint)_listener.LocalEndpoint).Port;
         _acceptLoopTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
     }
 

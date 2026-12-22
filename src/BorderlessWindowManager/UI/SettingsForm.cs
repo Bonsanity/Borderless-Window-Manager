@@ -7,6 +7,7 @@ namespace BorderlessWindowManager.UI;
 public sealed class SettingsForm : Form
 {
     private readonly AppSettings _settings;
+    private readonly Action<AppSettings> _saveAction;
     private readonly CheckBox _chkOffScreenDefault;
     private readonly CheckBox _chkNotifications;
     private readonly NumericUpDown _numCustomSplit;
@@ -25,9 +26,14 @@ public sealed class SettingsForm : Form
     private readonly TextBox _txtSplit70;
     private readonly TextBox _txtEmergency;
 
-    public SettingsForm(AppSettings settings)
+    public SettingsForm(AppSettings settings) : this(settings, s => s.Save())
+    {
+    }
+
+    internal SettingsForm(AppSettings settings, Action<AppSettings> saveAction)
     {
         _settings = settings;
+        _saveAction = saveAction;
         _hkFullscreen = settings.ToggleWindowedFullscreen.Clone();
         _hkRestore = settings.RestoreSelectedWindow.Clone();
         _hkOffScreen = settings.ToggleOffScreenMovement.Clone();
@@ -216,6 +222,6 @@ public sealed class SettingsForm : Form
         _settings.OffScreenMovementDefault = _chkOffScreenDefault.Checked;
         _settings.ShowNotifications = _chkNotifications.Checked;
         _settings.CustomSplitRatio = (double)_numCustomSplit.Value / 100.0;
-        _settings.Save();
+        _saveAction(_settings);
     }
 }
